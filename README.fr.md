@@ -36,8 +36,8 @@ Je l'ai écrit pour avoir ce que propose Philips Hue, avec des ampoules moins ch
 Il faut [Rust](https://rustup.rs) 1.89 ou plus récent et un compilateur C.
 
 ```bash
-git clone https://github.com/Arnvalen/Localux
-cd Localux
+git clone https://github.com/Arnvalen/localux-public
+cd localux-public
 cargo run -p localux-server -- serve
 ```
 

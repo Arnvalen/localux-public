@@ -38,8 +38,8 @@ The app, the code comments and the detailed documentation are in French.
 You need [Rust](https://rustup.rs) 1.89 or later and a C compiler.
 
 ```bash
-git clone https://github.com/Arnvalen/Localux
-cd Localux
+git clone https://github.com/Arnvalen/localux-public
+cd localux-public
 cargo run -p localux-server -- serve
 ```
 

@@ -1,6 +1,6 @@
 [Unit]
 Description=Localux - passerelle domotique locale
-Documentation=https://github.com/Arnvalen/Localux
+Documentation=https://github.com/Arnvalen/localux-public
 # time-sync : le Pi n'a pas d'horloge matérielle ; les certificats exigent une heure correcte.
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
