@@ -94,6 +94,10 @@ node --test scripts/command-transport-check.mjs    # phone side of the command q
 bash scripts/wifi-watchdog-check.sh                # decisions of the Wi-Fi watchdog
 ```
 
+## With help from an AI
+
+The code, the tests and the documentation were written with an AI assistant. The need, the constraints and the decisions are mine.
+
 ## Licence
 
 [Apache-2.0](LICENSE). You can use, change and redistribute it, including commercially. If you redistribute it, keep the [NOTICE](NOTICE) file, which credits this project.

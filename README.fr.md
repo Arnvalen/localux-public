@@ -94,6 +94,10 @@ bash scripts/wifi-watchdog-check.sh                # décisions du chien de gard
 
 Pour développer : [docs/DEV.md](docs/DEV.md).
 
+## Avec l'aide d'une IA
+
+Le code, les tests et la documentation ont été écrits avec un assistant d'IA. Le besoin, les contraintes et les décisions viennent de moi.
+
 ## Licence
 
 [Apache-2.0](LICENSE). Vous pouvez l'utiliser, le modifier et le redistribuer, y compris dans un produit commercial. Si vous le redistribuez, gardez le fichier [NOTICE](NOTICE), qui cite ce projet.
