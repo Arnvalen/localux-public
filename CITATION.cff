@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use Localux in your work, please cite it as below."
+title: "Localux: a local Matter over Thread lighting gateway in Rust"
+type: software
+authors:
+  - name: "Arnvalen"
+    website: "https://arnvalen.ch"
+version: 1.1.2
+license: Apache-2.0
+repository-code: "https://github.com/Arnvalen/Localux"

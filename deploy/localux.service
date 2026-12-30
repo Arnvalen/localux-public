@@ -1,0 +1,43 @@
+[Unit]
+Description=Localux - passerelle domotique locale
+Documentation=https://github.com/Arnvalen/Localux
+# time-sync : le Pi n'a pas d'horloge matérielle ; les certificats exigent une heure correcte.
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=localux
+Group=localux
+EnvironmentFile=/etc/localux/localux.env
+ExecStart=/opt/localux/bin/localux serve
+Restart=on-failure
+RestartSec=3
+# /var/lib/localux : certificats, base de données et identifiants Matter (créé par systemd).
+StateDirectory=localux
+StateDirectoryMode=0750
+UMask=0077
+
+# Durcissement
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_NETLINK : énumération des interfaces réseau (mDNS) ; AF_UNIX : bus système D-Bus (BlueZ).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

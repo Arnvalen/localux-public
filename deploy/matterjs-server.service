@@ -1,0 +1,50 @@
+[Unit]
+Description=matterjs-server, contrôleur Matter de référence (démarré à la demande)
+Documentation=https://github.com/matter-js/matterjs-server
+After=network-online.target bluetooth.service otbr-agent.service
+Wants=network-online.target bluetooth.service
+
+[Service]
+Type=simple
+User=matterjs
+Group=matterjs
+# Le BLE passe par bluetoothd (D-Bus) : le groupe `bluetooth` suffit, pas de capacité réseau brute.
+SupplementaryGroups=bluetooth
+Environment=HOME=/var/lib/matterjs
+Environment=NODE_ENV=production
+Environment=NOBLE_BINDINGS=dbus
+# WebSocket et tableau de bord seulement sur la boucle locale (pas d'authentification sur cette API).
+ExecStart=/opt/node/bin/node --enable-source-maps /opt/matterjs-server/node_modules/matter-server/dist/esm/bin.js \
+    --storage-path /var/lib/matterjs/data \
+    --listen-address 127.0.0.1 --port 5580 \
+    --bluetooth-adapter 0 \
+    --disable-ota --disable-thread-diagnostics
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+# Pas de MemoryMax : Raspberry Pi OS démarre avec `cgroup_disable=memory`, un plafond serait ignoré sans le dire.
+# Mesuré à vide sur Pi 3B (1 Go) : RSS ~180 à 226 Mo (pic 240 Mo). Une mort par manque de mémoire relance le service.
+
+# Durcissement (V8 a besoin de pages exécutables : pas de MemoryDenyWriteExecute).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/matterjs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

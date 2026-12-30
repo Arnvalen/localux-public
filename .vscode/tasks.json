@@ -1,0 +1,58 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Localux: tests",
+      "type": "shell",
+      "command": "cargo test --workspace",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": "$rustc"
+    },
+    {
+      "label": "Localux: lancer en local (adaptateur simulé)",
+      "type": "shell",
+      "command": "cargo run -p localux-server -- serve --data-dir data",
+      "problemMatcher": "$rustc",
+      "isBackground": true
+    },
+    {
+      "label": "Localux: compiler pour le Pi (Linux ARM64)",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-arm64.ps1",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Localux: déployer sur le Pi (build, envoi, redémarrage)",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1 -PiHost ${input:piHost} -User ${input:piUser}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Localux: état du service sur le Pi",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1 -Action status -PiHost ${input:piHost} -User ${input:piUser}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Localux: logs du Pi (suivi)",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1 -Action logs -PiHost ${input:piHost} -User ${input:piUser}",
+      "isBackground": true,
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "piHost",
+      "type": "promptString",
+      "description": "Nom ou adresse du Raspberry Pi (par exemple localux.local)",
+      "default": "localux.local"
+    },
+    {
+      "id": "piUser",
+      "type": "promptString",
+      "description": "Utilisateur SSH sur le Pi"
+    }
+  ]
+}

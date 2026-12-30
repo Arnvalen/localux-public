@@ -1,0 +1,103 @@
+# Localux
+
+**Control Matter bulbs from a Raspberry Pi, without a cloud or an account.**
+
+[Version française](README.fr.md)
+
+<p>
+  <img src="docs/images/home.webp" width="260" alt="Home page of the app: rooms, brightness sliders, scenes and one lamp card">
+  <img src="docs/images/scenes.webp" width="260" alt="Scenes page of the app, with the scene templates">
+</p>
+
+Localux is a small server written in Rust. It runs on a Raspberry Pi, talks to Matter over Thread bulbs by radio, and serves its own web app, which you install on your phone from the browser. Scenes, sunrise alarms and schedules run on the Pi, so they work with the phone off or the internet down.
+
+I wrote it to get what Philips Hue offers, with cheaper bulbs.
+
+## Is it for you?
+
+| Your situation | Suggestion |
+|---|---|
+| You want to read a complete Matter controller application in Rust, from the radio queue to the web app | Yes, start with the [layout](#how-it-is-built) |
+| You have a Raspberry Pi, a Thread USB stick and a few Matter bulbs, and you are at ease with a terminal | Yes, but read the [limits](#limits) first |
+| You just want to see the app | Run it with [simulated bulbs](#try-it-without-hardware) |
+| You want sensors, plugs, many brands, or a supported product | Use [Home Assistant](https://www.home-assistant.io/) |
+
+The app, the code comments and the detailed documentation are in French.
+
+## What it does
+
+- Rooms, with cards that show the real colour of each lamp, whites, a colour wheel and "all off".
+- Static, looping or progressive scenes. They adapt to each bulb: a white bulb never receives a colour.
+- Sunrise alarms and "lights off" times, correct across daylight saving changes.
+- Access token, HTTPS with a local certificate authority that can only certify private names and addresses.
+- Optional remote access through [Tailscale](https://tailscale.com/), with nothing open to the internet.
+- Backup and restore, so that a dead SD card does not mean pairing every bulb again.
+
+## Try it without hardware
+
+You need [Rust](https://rustup.rs) 1.89 or later and a C compiler.
+
+```bash
+git clone https://github.com/Arnvalen/Localux
+cd Localux
+cargo run -p localux-server -- serve
+```
+
+Open <https://localhost:8443>. Two simulated bulbs are waiting: one in colour, one white. Your browser will warn you about the certificate, because the program has just created its own certificate authority in `data/tls/`.
+
+## Install it on a Raspberry Pi
+
+This is what it runs on at my place, and the only setup I have tested:
+
+| Part | Model |
+|---|---|
+| Computer | Raspberry Pi 3B, Raspberry Pi OS Lite 64-bit (Trixie) |
+| Thread radio | Sonoff ZBDongle-E, flashed with an OpenThread RCP firmware |
+| Bulbs | IKEA KAJPLATS E14 (colour) and E27 (white) |
+| Phone | Android, Chrome |
+
+The [installation guide](docs/DEPLOY.md) (in French) covers the SD card, the border router, pairing, remote access and backups. The PC scripts are written for PowerShell on Windows. The guide gives the equivalent commands for Linux.
+
+## How it is built
+
+| Folder | Role |
+|---|---|
+| `crates/localux-domain` | Devices, capabilities, scenes, alarms. Knows nothing about Matter or the network |
+| `crates/localux-matter` | `MatterBackend` interface, with a simulated backend and a real one based on [`matter-controller`](https://crates.io/crates/matter-controller) |
+| `crates/localux-store` | SQLite storage |
+| `crates/localux-server` | HTTPS API, scene engine, scheduler, command queues, embedded web app |
+| `frontend/` | Web app in plain JavaScript modules, no dependency and no build step |
+| `deploy/`, `scripts/` | Installation, maintenance and checks |
+
+The part I had to rework most is the [delivery of commands](docs/NETWORK-COMMANDS.md):
+
+- **One queue per bulb.** A bulb that does not answer does not slow down the others.
+- **Written before being sent.** Manual commands go to SQLite first. After a power cut, those still valid are sent again.
+- **An acknowledgement is not a state.** A bulb can accept a command without obeying. Localux reads the state back, and the app tells you when it could not confirm it.
+
+On my Raspberry Pi 3B, the median time to a bulb's acknowledgement was 123 ms and 128 ms for the two bulbs.
+
+## Limits
+
+- Tested with **two bulbs of one brand**, on one Raspberry Pi. Other Matter lights may work, I have not tried any.
+- Lights only. No sensors, plugs or switches.
+- Version 1.1.2 passes the automated tests but has not run on the real bulbs yet. My Pi runs 1.1.1.
+- The Thread stick sometimes drops out for a few seconds. Localux retries, but I have not found the cause.
+- It reads what the bulb reports. It cannot see whether the light is really on.
+- This is a personal project, not a certified Matter product.
+
+## Tests
+
+```bash
+cargo test --workspace                             # simulated bulbs, no radio
+node --test scripts/command-transport-check.mjs    # phone side of the command queue
+bash scripts/wifi-watchdog-check.sh                # decisions of the Wi-Fi watchdog
+```
+
+## Licence
+
+[Apache-2.0](LICENSE). You can use, change and redistribute it, including commercially. If you redistribute it, keep the [NOTICE](NOTICE) file, which credits this project.
+
+Matter, Thread, IKEA, Philips Hue, Raspberry Pi, Sonoff and Tailscale are trademarks of their owners. Localux is not affiliated with any of them.
+
+More about the project: [arnvalen.ch](https://arnvalen.ch/en/projects/localux.html).

@@ -1,0 +1,20 @@
+# Rust
+target/
+.tools/
+**/*.rs.bk
+
+# Secrets et données locales : ne jamais versionner
+.env
+.env.*
+*.key
+/secrets/
+/certs/
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Système
+Thumbs.db
+.DS_Store
+__pycache__/

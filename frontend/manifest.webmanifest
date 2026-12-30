@@ -1,0 +1,35 @@
+{
+  "name": "Localux",
+  "short_name": "Localux",
+  "description": "Passerelle domotique locale",
+  "lang": "fr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#14181f",
+  "theme_color": "#14181f",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Tout éteindre",
+      "short_name": "Éteindre",
+      "url": "/?action=eteindre",
+      "icons": [
+        { "src": "/shortcut-off-96.png", "sizes": "96x96", "type": "image/png", "purpose": "any maskable" },
+        { "src": "/shortcut-off-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" }
+      ]
+    },
+    {
+      "name": "Tout allumer",
+      "short_name": "Allumer",
+      "url": "/?action=allumer",
+      "icons": [
+        { "src": "/shortcut-on-96.png", "sizes": "96x96", "type": "image/png", "purpose": "any maskable" },
+        { "src": "/shortcut-on-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" }
+      ]
+    }
+  ]
+}

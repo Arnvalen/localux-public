@@ -1,0 +1,32 @@
+name: Contrôles
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p localux-server --features matter --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: node --test scripts/command-transport-check.mjs
+      - run: bash scripts/wifi-watchdog-check.sh
+      - run: cargo install cargo-audit --locked && cargo audit
+        if: always()

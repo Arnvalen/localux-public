@@ -1,0 +1,779 @@
+//! Moteur d'exécution des scènes et des réveils, et extinctions des couvre-feux.
+//!
+//! Une seule tâche planifie toutes les exécutions : elle dort jusqu'à la prochaine étape (aucune
+//! boucle occupée) et n'envoie une commande qu'aux changements de segment, avec la durée du
+//! segment comme transition native de l'ampoule.
+//!
+//! Priorités : la dernière exécution démarrée prend les appareils qu'elle vise (un réveil
+//! reprend donc les lampes d'une scène en cours) ; une commande manuelle libère l'appareil de
+//! toute exécution. Une exécution sans appareil s'arrête. Arrêter une exécution éteint ses lampes.
+//!
+//! Chaque appareil a sa file d'envoi : ses commandes partent dans l'ordre, et une lampe lente
+//! ou injoignable ne retarde ni les autres lampes ni le moteur (un arrêt répond tout de suite).
+//! Une étape qui n'a pas pu être transmise (radio ou lampe injoignable) est renvoyée pendant une
+//! minute, tant qu'aucune commande plus récente ne la remplace.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use localux_domain::{AlarmId, DeviceId, Keyframe, Plan, PlanPosition, PlanStep, SceneId};
+use localux_matter::{BackendError, MatterBackend};
+use localux_store::Store;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+/// Délai maximal accordé à une commande avant de passer à la suivante.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Premier renvoi d'une étape non transmise ; le délai double ensuite jusqu'au plafond.
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(16);
+/// Au-delà, l'étape est abandonnée : une lampe revenue après une vraie coupure de courant ne
+/// doit pas se rallumer longtemps après.
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
+
+/// Exécution fictive des extinctions demandées hors de toute exécution (couvre-feu).
+const NO_RUN: u64 = 0;
+
+/// Origine d'une exécution. Les aperçus ne sont jamais repris après un redémarrage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunSource {
+    Scene { scene_id: SceneId },
+    Alarm { alarm_id: AlarmId, start_ms: i64 },
+    Preview,
+}
+
+impl RunSource {
+    fn persistent(&self) -> bool {
+        !matches!(self, Self::Preview)
+    }
+}
+
+/// Exécution en cours, telle que l'interface la voit.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunInfo {
+    pub id: u64,
+    pub name: String,
+    pub source: RunSource,
+    pub devices: Vec<DeviceId>,
+    /// Activation (ms Unix).
+    pub started_ms: i64,
+    /// Fin prévue (ms Unix), absente pour une boucle.
+    pub ends_ms: Option<i64>,
+    #[serde(rename = "loop")]
+    pub repeat: bool,
+}
+
+/// Demande de démarrage. `elapsed_ms` > 0 reprend une exécution en cours de route.
+pub struct StartRun {
+    pub name: String,
+    pub source: RunSource,
+    pub plan: Plan,
+    /// Activation (ms Unix), conservée pour la reprise.
+    pub origin_ms: i64,
+    pub elapsed_ms: u64,
+    /// Ligne déjà enregistrée (reprise après redémarrage).
+    pub stored_id: Option<i64>,
+}
+
+type Matcher = Box<dyn Fn(&RunSource) -> bool + Send>;
+
+enum Request {
+    Start(Box<StartRun>, oneshot::Sender<Option<RunInfo>>),
+    Stop(u64, oneshot::Sender<bool>),
+    StopMatching(Matcher, oneshot::Sender<()>),
+    Release(Vec<DeviceId>, oneshot::Sender<()>),
+    SwitchOff(Vec<DeviceId>, oneshot::Sender<()>),
+}
+
+/// Poignée vers la tâche du moteur (clonable).
+#[derive(Clone)]
+pub struct Engine {
+    tx: mpsc::Sender<Request>,
+    runs: watch::Receiver<Arc<Vec<RunInfo>>>,
+}
+
+impl Engine {
+    pub fn spawn(backend: Arc<dyn MatterBackend>, store: Arc<Store>) -> Self {
+        let (tx, rx) = mpsc::channel(32);
+        let (runs_tx, runs) = watch::channel(Arc::new(Vec::new()));
+        let (outcomes_tx, outcomes) = mpsc::unbounded_channel();
+        let task = Task {
+            backend,
+            store,
+            rx,
+            runs_tx,
+            runs: Vec::new(),
+            pending: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            outcomes_tx,
+            outcomes,
+            next_id: 1,
+            next_seq: 0,
+        };
+        tokio::spawn(task.run());
+        Self { tx, runs }
+    }
+
+    /// Démarre une exécution ; `None` si elle est déjà terminée (reprise tardive) ou si le
+    /// moteur est arrêté.
+    pub async fn start(&self, run: StartRun) -> Option<RunInfo> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::Start(Box::new(run), reply))
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    pub async fn stop(&self, id: u64) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Request::Stop(id, reply)).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Arrête les exécutions dont l'origine satisfait `matcher` (scène supprimée ou modifiée…).
+    pub async fn stop_matching(&self, matcher: impl Fn(&RunSource) -> bool + Send + 'static) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Request::StopMatching(Box::new(matcher), reply))
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    /// Libère des appareils de toute exécution, avant une commande manuelle. Au retour, le
+    /// moteur ne leur enverra plus rien.
+    pub async fn release(&self, devices: Vec<DeviceId>) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Request::Release(devices, reply)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    /// Éteint des appareils (couvre-feu) : ils sont repris à toute exécution, comme par une
+    /// commande manuelle, et l'extinction est renvoyée pendant une minute si une lampe ne répond pas.
+    /// Une commande manuelle envoyée entre-temps annule ce renvoi.
+    pub async fn switch_off(&self, devices: Vec<DeviceId>) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Request::SwitchOff(devices, reply))
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    pub fn runs(&self) -> Arc<Vec<RunInfo>> {
+        self.runs.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<Vec<RunInfo>>> {
+        self.runs.clone()
+    }
+}
+
+/// État minimal d'une exécution : son plan compact, sa position, ses appareils.
+struct Active {
+    info: RunInfo,
+    stored_id: Option<i64>,
+    plan: Plan,
+    owned: BTreeSet<DeviceId>,
+    /// Instant de réception et temps déjà écoulé depuis l'activation à cet instant.
+    received: Instant,
+    elapsed0: u64,
+    pos: PlanPosition,
+}
+
+impl Active {
+    /// Temps du plan (ms depuis l'activation) de la prochaine étape.
+    fn next_step_ms(&self) -> Option<u64> {
+        self.plan
+            .steps
+            .get(self.pos.cursor)
+            .map(|s| self.plan.intro_ms + self.pos.cycle * self.plan.cycle_ms + s.at_ms)
+    }
+
+    fn instant_of(&self, plan_ms: u64) -> Instant {
+        self.received + Duration::from_millis(plan_ms.saturating_sub(self.elapsed0))
+    }
+
+    /// Prochaine échéance : une étape, ou la fin d'une exécution sans boucle.
+    fn deadline(&self) -> Option<Instant> {
+        match self.next_step_ms() {
+            Some(ms) => Some(self.instant_of(ms)),
+            None => self.plan.total_ms().map(|ms| self.instant_of(ms)),
+        }
+    }
+
+    fn advance(&mut self) {
+        self.pos.cursor += 1;
+        if self.pos.cursor >= self.plan.steps.len() && self.plan.repeat && self.plan.cycle_ms > 0 {
+            self.pos.cursor = 0;
+            self.pos.cycle += 1;
+        }
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        self.next_step_ms().is_none()
+            && self
+                .plan
+                .total_ms()
+                .is_some_and(|ms| self.instant_of(ms) <= now)
+    }
+}
+
+/// Étape non transmise, en attente de renvoi.
+struct Pending {
+    run: u64,
+    step: PlanStep,
+    /// Fin prévue de la transition d'origine : un renvoi ne la prolonge pas.
+    ends: Instant,
+    next_try: Instant,
+    delay: Duration,
+    give_up: Instant,
+}
+
+/// Dernière étape confiée à la file d'un appareil, en attente de son issue.
+struct InFlight {
+    seq: u64,
+    run: u64,
+    step: PlanStep,
+    ends: Instant,
+    /// Délai et limite du renvoi, pour une étape déjà renvoyée.
+    retry: Option<(Duration, Instant)>,
+}
+
+/// Travail confié à la file d'un appareil.
+enum Action {
+    /// Étape d'une exécution ; sa transition est raccourcie pour finir à `ends`.
+    Step {
+        seq: u64,
+        epoch: u64,
+        step: PlanStep,
+        ends: Instant,
+    },
+    /// Signale que tout ce qui précède est passé.
+    Barrier(oneshot::Sender<()>),
+}
+
+/// Issue de l'envoi d'une étape, rapportée par la file de l'appareil.
+struct Outcome {
+    device: DeviceId,
+    seq: u64,
+    sent: Sent,
+}
+
+/// File d'envoi d'un appareil.
+struct Lane {
+    tx: mpsc::UnboundedSender<Action>,
+    /// Change quand l'appareil change de main : ses étapes encore en file ne partent plus.
+    epoch: Arc<AtomicU64>,
+}
+
+impl Lane {
+    fn send(&self, action: Action) {
+        // La file ne s'arrête qu'avec le moteur.
+        let _ = self.tx.send(action);
+    }
+}
+
+/// Issue de l'envoi d'une étape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Done,
+    /// Refus définitif (étape invalide, appareil inconnu ou commande refusée) : pas de renvoi.
+    Refused,
+    Unreachable,
+}
+
+struct Task {
+    backend: Arc<dyn MatterBackend>,
+    store: Arc<Store>,
+    rx: mpsc::Receiver<Request>,
+    runs_tx: watch::Sender<Arc<Vec<RunInfo>>>,
+    runs: Vec<Active>,
+    pending: BTreeMap<DeviceId, Pending>,
+    in_flight: BTreeMap<DeviceId, InFlight>,
+    lanes: BTreeMap<DeviceId, Lane>,
+    outcomes_tx: mpsc::UnboundedSender<Outcome>,
+    outcomes: mpsc::UnboundedReceiver<Outcome>,
+    next_id: u64,
+    next_seq: u64,
+}
+
+impl Task {
+    async fn run(mut self) {
+        loop {
+            let deadline = self
+                .runs
+                .iter()
+                .filter_map(Active::deadline)
+                .chain(self.pending.values().map(|p| p.next_try))
+                .min();
+            tokio::select! {
+                request = self.rx.recv() => match request {
+                    Some(request) => self.handle(request),
+                    None => break,
+                },
+                Some(outcome) = self.outcomes.recv() => self.settle(outcome),
+                () = sleep_until(deadline) => self.fire_due(),
+            }
+        }
+    }
+
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::Start(run, reply) => {
+                let info = self.start(*run);
+                let _ = reply.send(info);
+            }
+            Request::Stop(id, reply) => {
+                let found = self.stop_where(|r| r.info.id == id);
+                let _ = reply.send(found);
+            }
+            Request::StopMatching(matcher, reply) => {
+                self.stop_where(|r| matcher(&r.info.source));
+                let _ = reply.send(());
+            }
+            Request::Release(devices, reply) => {
+                self.release(&devices);
+                // Réponse quand les files de ces appareils sont vides : la commande manuelle part
+                // après la dernière étape envoyée.
+                let barriers: Vec<_> = devices
+                    .iter()
+                    .filter_map(|device| self.lanes.get(device))
+                    .map(|lane| {
+                        let (done, wait) = oneshot::channel();
+                        lane.send(Action::Barrier(done));
+                        wait
+                    })
+                    .collect();
+                tokio::spawn(async move {
+                    for wait in barriers {
+                        let _ = wait.await;
+                    }
+                    let _ = reply.send(());
+                });
+            }
+            Request::SwitchOff(devices, reply) => {
+                self.release(&devices);
+                let now = Instant::now();
+                for device in devices {
+                    self.dispatch(NO_RUN, off_step(device), now, None);
+                }
+                let _ = reply.send(());
+            }
+        }
+        self.publish();
+    }
+
+    fn start(&mut self, run: StartRun) -> Option<RunInfo> {
+        let devices: Vec<DeviceId> = run.plan.intro.iter().map(|s| s.device.clone()).collect();
+        // Déjà terminée, ou plus aucun appareil (réveil dont les lampes ont disparu).
+        let resumed = run.plan.resume_at(run.elapsed_ms);
+        let Some((immediate, pos)) = resumed.filter(|_| !devices.is_empty()) else {
+            if let Some(id) = run.stored_id {
+                self.forget(id);
+            }
+            return None;
+        };
+        // Les étapes de la nouvelle exécution remplacent celles de la précédente.
+        self.release(&devices);
+
+        let stored_id = match run.stored_id {
+            Some(id) => Some(id),
+            None if run.source.persistent() => self.persist(&run.source, run.origin_ms, &devices),
+            None => None,
+        };
+        let started_ms = run.origin_ms;
+        let info = RunInfo {
+            id: self.next_id,
+            name: run.name,
+            source: run.source,
+            devices: devices.clone(),
+            started_ms,
+            ends_ms: run
+                .plan
+                .total_ms()
+                .map(|ms| started_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))),
+            repeat: run.plan.repeat,
+        };
+        self.next_id += 1;
+        tracing::info!(run = info.id, name = %info.name, devices = devices.len(), "exécution démarrée");
+
+        let now = Instant::now();
+        self.runs.push(Active {
+            info: info.clone(),
+            stored_id,
+            plan: run.plan,
+            owned: devices.into_iter().collect(),
+            received: now,
+            elapsed0: run.elapsed_ms,
+            pos,
+        });
+        for step in immediate {
+            let ends = now + Duration::from_millis(u64::from(step.transition_ms));
+            self.dispatch(info.id, step, ends, None);
+        }
+        Some(info)
+    }
+
+    fn fire_due(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for run in &mut self.runs {
+            while let Some(ms) = run.next_step_ms() {
+                let at = run.instant_of(ms);
+                if at > now {
+                    break;
+                }
+                let step = run.plan.steps[run.pos.cursor].clone();
+                run.advance();
+                if run.owned.contains(&step.device) {
+                    let ends = at + Duration::from_millis(u64::from(step.transition_ms));
+                    due.push((run.info.id, step, ends));
+                }
+            }
+        }
+        let retries: Vec<DeviceId> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.next_try <= now)
+            .map(|(device, _)| device.clone())
+            .collect();
+        for (run, step, ends) in due {
+            self.dispatch(run, step, ends, None);
+        }
+        // Une étape plus récente pour cet appareil a déjà remplacé le renvoi.
+        for device in retries {
+            if let Some(p) = self.pending.remove(&device) {
+                self.dispatch(p.run, p.step, p.ends, Some((p.delay, p.give_up)));
+            }
+        }
+        let before = self.runs.len();
+        self.remove_where(|r| r.finished(now));
+        if self.runs.len() != before {
+            self.publish();
+        }
+    }
+
+    /// Confie une étape à la file de son appareil ; elle remplace tout renvoi en attente.
+    fn dispatch(
+        &mut self,
+        run: u64,
+        step: PlanStep,
+        ends: Instant,
+        retry: Option<(Duration, Instant)>,
+    ) {
+        let device = step.device.clone();
+        self.pending.remove(&device);
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let lane = self.lane(&device);
+        lane.send(Action::Step {
+            seq,
+            epoch: lane.epoch.load(Ordering::Acquire),
+            step: step.clone(),
+            ends,
+        });
+        self.in_flight.insert(
+            device,
+            InFlight {
+                seq,
+                run,
+                step,
+                ends,
+                retry,
+            },
+        );
+    }
+
+    /// Issue d'une étape : une étape non transmise est gardée pour un renvoi.
+    fn settle(&mut self, Outcome { device, seq, sent }: Outcome) {
+        // Étape remplacée depuis, ou appareil qui a changé de main : issue sans effet.
+        if !matches!(self.in_flight.get(&device), Some(f) if f.seq == seq) {
+            return;
+        }
+        let Some(flight) = self.in_flight.remove(&device) else {
+            return;
+        };
+        if sent != Sent::Unreachable {
+            if flight.retry.is_some() && sent == Sent::Done {
+                tracing::info!(%device, "étape de scène renvoyée");
+            }
+            return;
+        }
+        let now = Instant::now();
+        let (delay, give_up) = match flight.retry {
+            Some((delay, give_up)) => ((delay * 2).min(RETRY_MAX_DELAY), give_up),
+            None => (RETRY_FIRST, now + RETRY_WINDOW),
+        };
+        let next_try = now + delay;
+        if next_try > give_up {
+            tracing::warn!(%device, "étape de scène abandonnée : appareil injoignable");
+            return;
+        }
+        self.pending.insert(
+            device,
+            Pending {
+                run: flight.run,
+                step: flight.step,
+                ends: flight.ends,
+                next_try,
+                delay,
+                give_up,
+            },
+        );
+    }
+
+    /// File d'envoi d'un appareil, créée à sa première commande.
+    fn lane(&mut self, device: &DeviceId) -> &Lane {
+        let (backend, outcomes) = (&self.backend, &self.outcomes_tx);
+        self.lanes.entry(device.clone()).or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let epoch = Arc::new(AtomicU64::new(0));
+            tokio::spawn(drive(
+                backend.clone(),
+                device.clone(),
+                rx,
+                epoch.clone(),
+                outcomes.clone(),
+            ));
+            Lane { tx, epoch }
+        })
+    }
+
+    /// L'appareil change de main : ses étapes en file, en cours d'envoi ou à renvoyer ne
+    /// comptent plus.
+    fn forsake(&mut self, device: &DeviceId) {
+        self.pending.remove(device);
+        self.in_flight.remove(device);
+        if let Some(lane) = self.lanes.get(device) {
+            lane.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Arrête les exécutions visées et éteint leurs lampes. L'extinction est une étape comme les
+    /// autres : renvoyée pendant une minute si la lampe ne répond pas (clé Thread qui décroche).
+    fn stop_where(&mut self, predicate: impl Fn(&Active) -> bool) -> bool {
+        let owned: Vec<(u64, DeviceId)> = self
+            .runs
+            .iter()
+            .filter(|r| predicate(r))
+            .flat_map(|r| r.owned.iter().map(|d| (r.info.id, d.clone())))
+            .collect();
+        let before = self.runs.len();
+        self.remove_where(&predicate);
+        if self.runs.len() == before {
+            return false;
+        }
+        let now = Instant::now();
+        for (run, device) in owned {
+            self.forsake(&device);
+            self.dispatch(run, off_step(device), now, None);
+        }
+        true
+    }
+
+    /// Libère des appareils de toute exécution.
+    fn release(&mut self, devices: &[DeviceId]) {
+        for device in devices {
+            self.forsake(device);
+        }
+        let mut changed = Vec::new();
+        for run in &mut self.runs {
+            let before = run.owned.len();
+            run.owned.retain(|d| !devices.contains(d));
+            if run.owned.len() != before {
+                run.info.devices.retain(|d| run.owned.contains(d));
+                changed.push(run.info.id);
+            }
+        }
+        for run in self
+            .runs
+            .iter()
+            .filter(|r| changed.contains(&r.info.id) && !r.owned.is_empty())
+        {
+            if let Some(id) = run.stored_id
+                && let Err(e) = self.store.update_run_devices(id, &run.info.devices)
+            {
+                tracing::warn!(error = %e, "mise à jour d'une exécution en base impossible");
+            }
+        }
+        self.remove_where(|r| r.owned.is_empty());
+    }
+
+    fn remove_where(&mut self, predicate: impl Fn(&Active) -> bool) {
+        let (gone, kept): (Vec<_>, Vec<_>) = self.runs.drain(..).partition(|r| predicate(r));
+        self.runs = kept;
+        for run in gone {
+            tracing::info!(run = run.info.id, name = %run.info.name, "exécution terminée");
+            if let Some(id) = run.stored_id {
+                self.forget(id);
+            }
+        }
+    }
+
+    fn persist(&self, source: &RunSource, origin_ms: i64, devices: &[DeviceId]) -> Option<i64> {
+        let source = serde_json::to_string(source).ok()?;
+        match self.store.insert_run(&source, origin_ms, devices) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!(error = %e, "exécution non enregistrée : pas de reprise après redémarrage");
+                None
+            }
+        }
+    }
+
+    fn forget(&self, id: i64) {
+        if let Err(e) = self.store.delete_run(id) {
+            tracing::warn!(error = %e, "suppression d'une exécution en base impossible");
+        }
+    }
+
+    fn publish(&self) {
+        let runs: Vec<RunInfo> = self.runs.iter().map(|r| r.info.clone()).collect();
+        self.runs_tx.send_if_modified(|current| {
+            if **current == runs {
+                false
+            } else {
+                *current = Arc::new(runs);
+                true
+            }
+        });
+    }
+}
+
+/// Extinction immédiate d'un appareil, sous forme d'étape (renvoyée comme les autres).
+fn off_step(device: DeviceId) -> PlanStep {
+    PlanStep {
+        at_ms: 0,
+        device,
+        target: Keyframe {
+            t_ms: 0,
+            brightness_pct: 0,
+            color_temperature_k: None,
+            color: None,
+        },
+        transition_ms: 0,
+    }
+}
+
+/// File d'envoi d'un appareil : exécute son travail dans l'ordre. Une étape d'une main
+/// précédente, ou suivie en file d'une étape plus récente, ne part pas.
+async fn drive(
+    backend: Arc<dyn MatterBackend>,
+    device: DeviceId,
+    mut rx: mpsc::UnboundedReceiver<Action>,
+    epoch: Arc<AtomicU64>,
+    outcomes: mpsc::UnboundedSender<Outcome>,
+) {
+    let mut queue = VecDeque::new();
+    loop {
+        if queue.is_empty() {
+            match rx.recv().await {
+                Some(action) => queue.push_back(action),
+                None => return,
+            }
+        }
+        while let Ok(action) = rx.try_recv() {
+            queue.push_back(action);
+        }
+        let Some(action) = queue.pop_front() else {
+            continue;
+        };
+        match action {
+            Action::Step {
+                seq,
+                epoch: owner,
+                mut step,
+                ends,
+            } => {
+                let current = epoch.load(Ordering::Acquire);
+                let replaced = queue
+                    .iter()
+                    .any(|a| matches!(a, Action::Step { epoch: e, .. } if *e == current));
+                if owner != current || replaced {
+                    continue;
+                }
+                let left = ends.saturating_duration_since(Instant::now());
+                step.transition_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+                let sent = send_step(backend.as_ref(), &step).await;
+                let _ = outcomes.send(Outcome {
+                    device: device.clone(),
+                    seq,
+                    sent,
+                });
+            }
+            Action::Barrier(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+/// Envoie une étape à son appareil, limitée à ses capacités.
+async fn send_step(backend: &dyn MatterBackend, step: &PlanStep) -> Sent {
+    let caps = match backend.device(&step.device).await {
+        Ok(snapshot) => snapshot.capabilities,
+        Err(e) => {
+            tracing::warn!(device = %step.device, error = %e, "étape de scène ignorée");
+            return Sent::Refused;
+        }
+    };
+    let commands = match step
+        .target
+        .request(&caps, step.transition_ms)
+        .into_commands(&caps)
+    {
+        Ok(commands) => commands,
+        Err(e) => {
+            tracing::warn!(device = %step.device, error = %e, "étape de scène invalide");
+            return Sent::Refused;
+        }
+    };
+    match tokio::time::timeout(COMMAND_TIMEOUT, backend.apply_batch(&step.device, commands)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(
+            e @ (BackendError::Unavailable { .. } | BackendError::Busy | BackendError::Expired),
+        )) => {
+            tracing::warn!(device = %step.device, error = %e, "commande de scène non transmise");
+            return Sent::Unreachable;
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(device = %step.device, error = %e, "commande de scène refusée");
+            return Sent::Refused;
+        }
+        Err(_) => {
+            tracing::warn!(device = %step.device, "commande de scène sans réponse");
+            return Sent::Unreachable;
+        }
+    }
+    Sent::Done
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Garde, dans un plan, les seuls appareils encore pilotés (reprise après redémarrage).
+pub fn restrict_plan(mut plan: Plan, devices: &[DeviceId]) -> Plan {
+    plan.intro.retain(|s| devices.contains(&s.device));
+    plan.steps.retain(|s| devices.contains(&s.device));
+    plan
+}

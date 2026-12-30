@@ -1,0 +1,52 @@
+[package]
+name = "localux-server"
+description = "Binaire localux : API HTTPS, PWA et supervision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Backend Matter réel (matter-controller) et appairage BLE → Thread : build du Pi (scripts/build-arm64.ps1).
+matter = ["localux-matter/matter"]
+ble = ["matter", "localux-matter/ble"]
+
+[[bin]]
+name = "localux"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+axum = "0.8.9"
+axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
+clap = { version = "4.6.7", features = ["derive", "env"] }
+getrandom = "0.4.3"
+if-addrs = "0.15.0"
+localux-domain = { path = "../localux-domain" }
+localux-matter = { path = "../localux-matter" }
+localux-store = { path = "../localux-store" }
+jiff = "0.2.38"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+rusqlite = "0.41.1"
+http-body-util = "0.1.5"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
+tower = { version = "0.5.3", features = ["util"] }

@@ -1,0 +1,18 @@
+* text=auto
+# Fins de ligne LF partout où le contenu est embarqué dans le binaire ou exécuté sur le Pi.
+*.md text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+*.example text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.webmanifest text eol=lf
+*.ps1 text eol=crlf
+*.png binary

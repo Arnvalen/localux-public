@@ -1,0 +1,63 @@
+# Développement
+
+Localux est développé sous Windows 11. Les tests, clippy et la compilation pour le Pi fonctionnent aussi sous Linux.
+
+## Outils requis
+
+| Outil | Version utilisée | Installation |
+|---|---|---|
+| Rust | 1.89 ou plus récent | https://rustup.rs (sous Windows : Build Tools Visual Studio 2022) |
+| Cible ARM64 | `aarch64-unknown-linux-gnu` | `rustup target add aarch64-unknown-linux-gnu` |
+| zig | 0.17.0 | `winget install zig.zig`, ou https://ziglang.org/download |
+| cargo-zigbuild | 0.24.0 | `cargo install cargo-zigbuild --locked` |
+| clippy, rustfmt | — | `rustup component add clippy rustfmt` |
+| Node.js | 26 (régénération des icônes, tests d'interface) | optionnel |
+
+Aucun Docker, aucune machine virtuelle : zig sert de compilateur C et d'éditeur de liens pour la cible Linux.
+
+## Commandes
+
+```powershell
+cargo test --workspace                 # 174 tests (domaine, persistance, transport, adaptateur simulé, conversions Matter, API, moteur, réveils, couvre-feux, TLS, interface)
+node --test scripts/command-transport-check.mjs # regroupement, pertes et idempotence côté téléphone
+cargo clippy -p localux-server --features matter --all-targets   # code de l'adaptateur Matter réel (sans BLE sur Windows)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo run -p localux-server -- serve   # https://localhost:8443 (adaptateur simulé)
+.\scripts\build-arm64.ps1              # binaire Linux ARM64 : target\aarch64-unknown-linux-gnu\release\localux
+node scripts/gen-icons.mjs             # régénère frontend/icon-*.png et frontend/shortcut-*.png
+```
+
+Compiler pour le Pi depuis Linux, sans les scripts PowerShell :
+
+```bash
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p localux-server --features matter,ble
+```
+
+Organisation du code :
+
+| Dossier | Rôle |
+|---|---|
+| `crates/localux-domain` | Appareils, capacités, commandes, pièces, scènes (format compact, plan, reprise), réveils et couvre-feux (fuseau, changements d'heure) |
+| `crates/localux-store` | SQLite (WAL) : pièces, noms, scènes, réveils, couvre-feux, exécutions en cours |
+| `crates/localux-matter` | Interface `MatterBackend`, adaptateur simulé (`sim.rs`) et adaptateur réel `matter-controller` (`controller.rs`, feature `matter` ; appairage BLE avec la feature `ble`), conversions Matter (`convert.rs`) |
+| `crates/localux-server` | Binaire `localux` : API HTTPS (`app.rs`, `catalog.rs` pour pièces, scènes, réveils et couvre-feux), moteur d'exécution (`engine.rs`), ordonnanceur des réveils et des couvre-feux (`alarms.rs`), suivi des adresses pour le certificat (`net.rs`), interface embarquée (`web.rs`) |
+| `crates/localux-server/src/commands.rs` | Transport partagé : file bornée par appareil, admission durable, idempotence, reprises, échéance et lecture d'état |
+| `frontend/` | PWA en modules ES sans dépendance : `app.js` (accueil, réglages, direct), `scenes.js` (modèles, génération des points clés, éditeur), `alarms.js` (onglet Horaires), `curfews.js`, `commands.js` (envoi des commandes), `ui.js`, `color.js`, `state.js` |
+
+Contrat et limites du transport : [NETWORK-COMMANDS.md](NETWORK-COMMANDS.md). Les tests n'exécutent aucune commande sur les vraies lampes.
+
+Les tests du moteur et des réveils suspendent le temps de Tokio (`start_paused`) : 20 minutes de scène passent en quelques millisecondes. Le contrôle de bout en bout de la PWA dans Edge est `scripts/pwa-check.mjs` (voir DEPLOY.md).
+
+Les mêmes actions existent comme tâches VS Code (`Terminal > Exécuter une tâche`, fichier `.vscode/tasks.json`).
+
+**Version** : numéro de `Cargo.toml` (`[workspace.package]`) et commit Git ajouté par `crates/localux-server/build.rs`, par exemple `localux 1.1.2 (a1b2c3d)` ; « modifié » s'ajoute si les sources compilées ne sont pas celles du commit. À vérifier après chaque installation : `ssh pi@<hôte> /opt/localux/bin/localux --version`.
+
+Au premier lancement, `localux serve` crée dans `data\tls\` l'autorité de certification locale et le certificat du serveur. Le dossier `data\` est ignoré par Git.
+
+## Pièges rencontrés
+
+- **zig introuvable dans une session déjà ouverte (Windows)** : winget modifie le PATH utilisateur, mais pas celui des terminaux existants. Rouvrez le terminal ; les scripts du dépôt retrouvent zig tout seuls.
+- **`curl` sous Windows et la CA locale** : curl (Schannel) répond « the revocation status is unknown » parce que la CA locale n'a ni CRL ni OCSP. Ajoutez `--ssl-no-revoke` pour les essais en ligne de commande : `curl --ssl-no-revoke --cacert data\tls\ca.crt https://localhost:8443/api/health`.
+- **Scripts PowerShell** : Windows PowerShell 5.1 lit un script UTF-8 sans BOM comme de l'ANSI. Les fichiers `scripts\*.ps1` sont enregistrés avec BOM ; conservez-le.
+- **`libdbus-sys` (feature BLE)** : il faut activer sa feature `vendored` (voir `crates/localux-matter/Cargo.toml`), sinon `pkg-config` fait échouer la compilation croisée.
