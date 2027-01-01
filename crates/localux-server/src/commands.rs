@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use localux_domain::{Availability, DeviceEvent, DeviceId, DeviceSnapshot, LightCommand};
+use localux_domain::{
+    AccessoryEvent, AccessorySnapshot, Availability, DeviceEvent, DeviceId, DeviceSnapshot,
+    LightCommand,
+};
 use localux_matter::{BackendError, MatterBackend};
 use localux_store::{CommandPhase, Store, StoredCommand};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -434,6 +437,12 @@ impl MatterBackend for CommandBus {
     }
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.events.subscribe()
+    }
+    async fn accessories(&self) -> Result<Vec<AccessorySnapshot>, BackendError> {
+        self.backend.accessories().await
+    }
+    fn subscribe_accessories(&self) -> broadcast::Receiver<AccessoryEvent> {
+        self.backend.subscribe_accessories()
     }
 }
 

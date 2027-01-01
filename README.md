@@ -5,8 +5,9 @@
 [Version française](README.fr.md)
 
 <p>
-  <img src="docs/images/home.webp" width="260" alt="Home page of the app: rooms, brightness sliders, scenes and one lamp card">
+  <img src="docs/images/home.webp" width="260" alt="Home page of the app, in simulation: air sensor, rooms, brightness sliders, scenes and lamp cards">
   <img src="docs/images/scenes.webp" width="260" alt="Scenes page of the app, with the scene templates">
+  <img src="docs/images/schedules.webp" width="260" alt="Schedules page of the app, in simulation: lights off at a set time, and lights off when leaving">
 </p>
 
 Localux is a small server written in Rust. It runs on a Raspberry Pi, talks to Matter over Thread bulbs by radio, and serves its own web app, which you install on your phone from the browser. Scenes, sunrise alarms and schedules run on the Pi, so they work with the phone off or the internet down.
@@ -20,15 +21,17 @@ I wrote it to get what Philips Hue offers, with cheaper bulbs.
 | You want to read a complete Matter controller application in Rust, from the radio queue to the web app | Yes, start with the [layout](#how-it-is-built) |
 | You have a Raspberry Pi, a Thread USB stick and a few Matter bulbs, and you are at ease with a terminal | Yes, but read the [limits](#limits) first |
 | You just want to see the app | Run it with [simulated bulbs](#try-it-without-hardware) |
-| You want sensors, plugs, many brands, or a supported product | Use [Home Assistant](https://www.home-assistant.io/) |
+| You want motion sensors, plugs, many brands, or a supported product | Use [Home Assistant](https://www.home-assistant.io/) |
 
 The app, the code comments and the detailed documentation are in French.
 
 ## What it does
 
-- Rooms, with cards that show the real colour of each lamp, whites, a colour wheel and "all off".
+- Rooms, with one brightness and one tint or colour for the whole room, cards that show the real colour of each lamp, and "all off".
 - Static, looping or progressive scenes. They adapt to each bulb: a white bulb never receives a colour.
 - Sunrise alarms and "lights off" times, correct across daylight saving changes.
+- Lights off when you leave. Every 30 s, the Pi checks whether your phone is on the home Wi-Fi, and it turns off the rooms you chose once the phone has been gone for 5 to 30 minutes. It uses no location, and there is nothing to install on the phone.
+- Matter wireless buttons (short, double or long press) and air sensors (CO₂, PM2.5, temperature, humidity), with a 30-day history. So far, this part has only run in [simulation](#limits).
 - Access token, HTTPS with a local certificate authority that can only certify private names and addresses.
 - Optional remote access through [Tailscale](https://tailscale.com/), with nothing open to the internet.
 - Backup and restore, so that a dead SD card does not mean pairing every bulb again.
@@ -43,7 +46,7 @@ cd localux-public
 cargo run -p localux-server -- serve
 ```
 
-Open <https://localhost:8443>. Two simulated bulbs are waiting: one in colour, one white. Your browser will warn you about the certificate, because the program has just created its own certificate authority in `data/tls/`.
+Open <https://localhost:8443>. Two simulated bulbs are waiting, one in colour and one white, with a simulated button and air sensor. Your browser will warn you about the certificate, because the program has just created its own certificate authority in `data/tls/`.
 
 ## Install it on a Raspberry Pi
 
@@ -80,8 +83,9 @@ On my Raspberry Pi 3B, the median time to a bulb's acknowledgement was 123 ms an
 ## Limits
 
 - Tested with **two bulbs of one brand**, on one Raspberry Pi. Other Matter lights may work, I have not tried any.
-- Lights only. No sensors, plugs or switches.
-- Version 1.1.2 passes the automated tests but has not run on the real bulbs yet. My Pi runs 1.1.1.
+- No plugs and no motion sensors. Buttons and air sensors are written and tested in simulation, but I do not own any yet, so they have never been paired for real.
+- My Pi runs version 1.3.0. Room tint and lights off when leaving have been tried on the real bulbs, once each. Two of the fixes made in 1.1.2 have not: what happens after a radio error while a bulb is being described, and when a bulb is slow to answer just before being turned off.
+- Leaving is noticed through the Wi-Fi only. Turning the phone's Wi-Fi off, or an empty battery, counts as leaving. If the router gives the phone another address, you have to change it in the app.
 - The Thread stick sometimes drops out for a few seconds. Localux retries, but I have not found the cause.
 - It reads what the bulb reports. It cannot see whether the light is really on.
 - This is a personal project, not a certified Matter product.

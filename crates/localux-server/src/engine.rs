@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use localux_domain::{AlarmId, DeviceId, Keyframe, Plan, PlanPosition, PlanStep, SceneId};
 use localux_matter::{BackendError, MatterBackend};
-use localux_store::Store;
+use localux_store::{Store, StoredRun};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -36,13 +36,27 @@ const RETRY_WINDOW: Duration = Duration::from_secs(60);
 
 /// Exécution fictive des extinctions demandées hors de toute exécution (couvre-feu).
 const NO_RUN: u64 = 0;
+const ALARM_OFF_CATCH_UP_MS: i64 = 30 * 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlarmAutoOff {
+    pub sunrise_end_ms: i64,
+    pub at_ms: i64,
+}
 
 /// Origine d'une exécution. Les aperçus ne sont jamais repris après un redémarrage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunSource {
-    Scene { scene_id: SceneId },
-    Alarm { alarm_id: AlarmId, start_ms: i64 },
+    Scene {
+        scene_id: SceneId,
+    },
+    Alarm {
+        alarm_id: AlarmId,
+        start_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_off: Option<AlarmAutoOff>,
+    },
     Preview,
 }
 
@@ -86,7 +100,8 @@ enum Request {
     Stop(u64, oneshot::Sender<bool>),
     StopMatching(Matcher, oneshot::Sender<()>),
     Release(Vec<DeviceId>, oneshot::Sender<()>),
-    SwitchOff(Vec<DeviceId>, oneshot::Sender<()>),
+    SwitchOff(Vec<DeviceId>, i64, oneshot::Sender<()>),
+    DiscardDeferred(i64),
 }
 
 /// Poignée vers la tâche du moteur (clonable).
@@ -97,7 +112,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn spawn(backend: Arc<dyn MatterBackend>, store: Arc<Store>) -> Self {
+    pub fn spawn(
+        backend: Arc<dyn MatterBackend>,
+        store: Arc<Store>,
+        saved_alarms: &[StoredRun],
+    ) -> Self {
         let (tx, rx) = mpsc::channel(32);
         let (runs_tx, runs) = watch::channel(Arc::new(Vec::new()));
         let (outcomes_tx, outcomes) = mpsc::unbounded_channel();
@@ -107,6 +126,13 @@ impl Engine {
             rx,
             runs_tx,
             runs: Vec::new(),
+            deferred: saved_alarms
+                .iter()
+                .filter_map(|row| {
+                    let source = serde_json::from_str::<RunSource>(&row.source).ok()?;
+                    Some((row.id, (source, row.devices.clone())))
+                })
+                .collect(),
             pending: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             lanes: BTreeMap::new(),
@@ -163,16 +189,20 @@ impl Engine {
     /// Éteint des appareils (couvre-feu) : ils sont repris à toute exécution, comme par une
     /// commande manuelle, et l'extinction est renvoyée pendant une minute si une lampe ne répond pas.
     /// Une commande manuelle envoyée entre-temps annule ce renvoi.
-    pub async fn switch_off(&self, devices: Vec<DeviceId>) {
+    pub async fn switch_off(&self, devices: Vec<DeviceId>, due_ms: i64) {
         let (reply, rx) = oneshot::channel();
         if self
             .tx
-            .send(Request::SwitchOff(devices, reply))
+            .send(Request::SwitchOff(devices, due_ms, reply))
             .await
             .is_ok()
         {
             let _ = rx.await;
         }
+    }
+
+    pub async fn discard_deferred(&self, id: i64) {
+        let _ = self.tx.send(Request::DiscardDeferred(id)).await;
     }
 
     pub fn runs(&self) -> Arc<Vec<RunInfo>> {
@@ -194,9 +224,23 @@ struct Active {
     received: Instant,
     elapsed0: u64,
     pos: PlanPosition,
+    auto_off_ms: Option<u64>,
+    auto_off_sent: bool,
 }
 
 impl Active {
+    fn release(&mut self, devices: &[DeviceId]) -> bool {
+        let before = self.owned.len();
+        self.owned.retain(|device| !devices.contains(device));
+        if self.owned.len() == before {
+            return false;
+        }
+        self.info
+            .devices
+            .retain(|device| self.owned.contains(device));
+        true
+    }
+
     /// Temps du plan (ms depuis l'activation) de la prochaine étape.
     fn next_step_ms(&self) -> Option<u64> {
         self.plan
@@ -213,7 +257,11 @@ impl Active {
     fn deadline(&self) -> Option<Instant> {
         match self.next_step_ms() {
             Some(ms) => Some(self.instant_of(ms)),
-            None => self.plan.total_ms().map(|ms| self.instant_of(ms)),
+            None if self.auto_off_sent => None,
+            None => self
+                .auto_off_ms
+                .or_else(|| self.plan.total_ms())
+                .map(|ms| self.instant_of(ms)),
         }
     }
 
@@ -226,7 +274,8 @@ impl Active {
     }
 
     fn finished(&self, now: Instant) -> bool {
-        self.next_step_ms().is_none()
+        self.auto_off_ms.is_none()
+            && self.next_step_ms().is_none()
             && self
                 .plan
                 .total_ms()
@@ -304,6 +353,8 @@ struct Task {
     rx: mpsc::Receiver<Request>,
     runs_tx: watch::Sender<Arc<Vec<RunInfo>>>,
     runs: Vec<Active>,
+    /// Réveils en attente d'une heure fiable, avec les lampes qu'ils pilotent encore.
+    deferred: BTreeMap<i64, (RunSource, Vec<DeviceId>)>,
     pending: BTreeMap<DeviceId, Pending>,
     in_flight: BTreeMap<DeviceId, InFlight>,
     lanes: BTreeMap<DeviceId, Lane>,
@@ -345,6 +396,15 @@ impl Task {
             }
             Request::StopMatching(matcher, reply) => {
                 self.stop_where(|r| matcher(&r.info.source));
+                let ids: Vec<_> = self
+                    .deferred
+                    .iter()
+                    .filter_map(|(id, (source, _))| matcher(source).then_some(*id))
+                    .collect();
+                for id in ids {
+                    self.deferred.remove(&id);
+                    self.forget(id);
+                }
                 let _ = reply.send(());
             }
             Request::Release(devices, reply) => {
@@ -367,7 +427,14 @@ impl Task {
                     let _ = reply.send(());
                 });
             }
-            Request::SwitchOff(devices, reply) => {
+            Request::SwitchOff(mut devices, due_ms, reply) => {
+                // Un couvre-feu rattrapé ne reprend pas les lampes d'un réveil plus récent.
+                devices.retain(|device| {
+                    !self.runs.iter().any(|run| {
+                        matches!(&run.info.source, RunSource::Alarm { start_ms, .. } if *start_ms > due_ms)
+                            && run.owned.contains(device)
+                    })
+                });
                 self.release(&devices);
                 let now = Instant::now();
                 for device in devices {
@@ -375,14 +442,63 @@ impl Task {
                 }
                 let _ = reply.send(());
             }
+            Request::DiscardDeferred(id) => {
+                if self.deferred.remove(&id).is_some() {
+                    self.forget(id);
+                }
+            }
         }
         self.publish();
     }
 
-    fn start(&mut self, run: StartRun) -> Option<RunInfo> {
-        let devices: Vec<DeviceId> = run.plan.intro.iter().map(|s| s.device.clone()).collect();
-        // Déjà terminée, ou plus aucun appareil (réveil dont les lampes ont disparu).
-        let resumed = run.plan.resume_at(run.elapsed_ms);
+    fn start(&mut self, mut run: StartRun) -> Option<RunInfo> {
+        let mut saved_devices = None;
+        let auto_off = match &run.source {
+            RunSource::Alarm {
+                alarm_id,
+                start_ms,
+                auto_off,
+            } => {
+                if let Some(id) = run.stored_id {
+                    let (_, devices) = self.deferred.remove(&id)?;
+                    run.plan = restrict_plan(run.plan, &devices);
+                    saved_devices = Some(devices);
+                } else {
+                    let alarm = self.store.alarm(*alarm_id).ok().flatten()?;
+                    if !alarm.definition.enabled
+                        || alarm.last_fired_ms.is_some_and(|done| done >= *start_ms)
+                        || self.runs.iter().any(|active| {
+                            matches!(&active.info.source, RunSource::Alarm {
+                                alarm_id: active_alarm, start_ms: active_start, ..
+                            } if active_alarm == alarm_id && active_start == start_ms)
+                        })
+                    {
+                        return None;
+                    }
+                }
+                *auto_off
+            }
+            _ => None,
+        };
+        let devices = saved_devices
+            .filter(|_| auto_off.is_some())
+            .unwrap_or_else(|| run.plan.intro.iter().map(|s| s.device.clone()).collect());
+        let auto_off_ms = auto_off.map(|timing| since_origin(timing.at_ms, run.origin_ms));
+        let resumed = if let Some(timing) = auto_off
+            && run.elapsed_ms >= since_origin(timing.sunrise_end_ms, run.origin_ms)
+        {
+            let latest = timing.at_ms.saturating_add(ALARM_OFF_CATCH_UP_MS);
+            // Pendant le maintien et le rattrapage, seules les commandes d'extinction restent dues.
+            (run.elapsed_ms <= since_origin(latest, run.origin_ms)).then_some((
+                Vec::new(),
+                PlanPosition {
+                    cycle: 0,
+                    cursor: run.plan.steps.len(),
+                },
+            ))
+        } else {
+            run.plan.resume_at(run.elapsed_ms)
+        };
         let Some((immediate, pos)) = resumed.filter(|_| !devices.is_empty()) else {
             if let Some(id) = run.stored_id {
                 self.forget(id);
@@ -404,10 +520,11 @@ impl Task {
             source: run.source,
             devices: devices.clone(),
             started_ms,
-            ends_ms: run
-                .plan
-                .total_ms()
-                .map(|ms| started_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))),
+            ends_ms: auto_off.map(|timing| timing.at_ms).or_else(|| {
+                run.plan
+                    .total_ms()
+                    .map(|ms| started_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))
+            }),
             repeat: run.plan.repeat,
         };
         self.next_id += 1;
@@ -422,6 +539,8 @@ impl Task {
             received: now,
             elapsed0: run.elapsed_ms,
             pos,
+            auto_off_ms,
+            auto_off_sent: false,
         });
         for step in immediate {
             let ends = now + Duration::from_millis(u64::from(step.transition_ms));
@@ -433,6 +552,7 @@ impl Task {
     fn fire_due(&mut self) {
         let now = Instant::now();
         let mut due = Vec::new();
+        let mut auto_offs = Vec::new();
         for run in &mut self.runs {
             while let Some(ms) = run.next_step_ms() {
                 let at = run.instant_of(ms);
@@ -446,6 +566,10 @@ impl Task {
                     due.push((run.info.id, step, ends));
                 }
             }
+            if !run.auto_off_sent && run.auto_off_ms.is_some_and(|ms| run.instant_of(ms) <= now) {
+                run.auto_off_sent = true;
+                auto_offs.extend(run.owned.iter().map(|device| (run.info.id, device.clone())));
+            }
         }
         let retries: Vec<DeviceId> = self
             .pending
@@ -456,6 +580,10 @@ impl Task {
         for (run, step, ends) in due {
             self.dispatch(run, step, ends, None);
         }
+        for (run, device) in auto_offs {
+            self.forsake(&device);
+            self.dispatch(run, off_step(device), now, None);
+        }
         // Une étape plus récente pour cet appareil a déjà remplacé le renvoi.
         for device in retries {
             if let Some(p) = self.pending.remove(&device) {
@@ -465,6 +593,22 @@ impl Task {
         let before = self.runs.len();
         self.remove_where(|r| r.finished(now));
         if self.runs.len() != before {
+            self.publish();
+        }
+    }
+
+    /// Une lampe dont l'extinction est terminée n'a plus d'échéance à reprendre en base.
+    fn complete_auto_off(&mut self, run_id: u64, device: &DeviceId) {
+        let Some(run) = self
+            .runs
+            .iter_mut()
+            .find(|run| run.auto_off_sent && run.info.id == run_id)
+        else {
+            return;
+        };
+        if run.release(std::slice::from_ref(device)) {
+            save_run_devices(&self.store, run);
+            self.remove_where(|run| run.owned.is_empty());
             self.publish();
         }
     }
@@ -513,6 +657,7 @@ impl Task {
             if flight.retry.is_some() && sent == Sent::Done {
                 tracing::info!(%device, "étape de scène renvoyée");
             }
+            self.complete_auto_off(flight.run, &device);
             return;
         }
         let now = Instant::now();
@@ -523,6 +668,7 @@ impl Task {
         let next_try = now + delay;
         if next_try > give_up {
             tracing::warn!(%device, "étape de scène abandonnée : appareil injoignable");
+            self.complete_auto_off(flight.run, &device);
             return;
         }
         self.pending.insert(
@@ -592,27 +738,28 @@ impl Task {
         for device in devices {
             self.forsake(device);
         }
-        let mut changed = Vec::new();
         for run in &mut self.runs {
-            let before = run.owned.len();
-            run.owned.retain(|d| !devices.contains(d));
-            if run.owned.len() != before {
-                run.info.devices.retain(|d| run.owned.contains(d));
-                changed.push(run.info.id);
-            }
-        }
-        for run in self
-            .runs
-            .iter()
-            .filter(|r| changed.contains(&r.info.id) && !r.owned.is_empty())
-        {
-            if let Some(id) = run.stored_id
-                && let Err(e) = self.store.update_run_devices(id, &run.info.devices)
-            {
-                tracing::warn!(error = %e, "mise à jour d'une exécution en base impossible");
+            if run.release(devices) {
+                save_run_devices(&self.store, run);
             }
         }
         self.remove_where(|r| r.owned.is_empty());
+        self.deferred.retain(|id, (_, owned)| {
+            let before = owned.len();
+            owned.retain(|device| !devices.contains(device));
+            if owned.len() == before {
+                return true;
+            }
+            let result = if owned.is_empty() {
+                self.store.delete_run(*id)
+            } else {
+                self.store.update_run_devices(*id, owned)
+            };
+            if let Err(e) = result {
+                tracing::warn!(error = %e, "mise à jour d'un réveil en attente impossible");
+            }
+            !owned.is_empty()
+        });
     }
 
     fn remove_where(&mut self, predicate: impl Fn(&Active) -> bool) {
@@ -653,6 +800,19 @@ impl Task {
                 true
             }
         });
+    }
+}
+
+fn since_origin(at_ms: i64, origin_ms: i64) -> u64 {
+    u64::try_from(at_ms.saturating_sub(origin_ms)).unwrap_or(0)
+}
+
+fn save_run_devices(store: &Store, run: &Active) {
+    if !run.owned.is_empty()
+        && let Some(id) = run.stored_id
+        && let Err(e) = store.update_run_devices(id, &run.info.devices)
+    {
+        tracing::warn!(error = %e, "mise à jour d'une exécution en base impossible");
     }
 }
 

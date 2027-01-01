@@ -425,6 +425,7 @@ async fn alarms_are_validated_and_listed_with_their_next_occurrence() {
     assert_eq!(status, StatusCode::CREATED, "{saved}");
     assert_eq!(saved["days"], json!([1, 2, 3, 4, 5]));
     assert_eq!(saved["sunrise_colors"], true);
+    assert!(saved["auto_off_min"].is_null());
     let (start, end) = (
         saved["next_start_ms"].as_i64().unwrap(),
         saved["next_end_ms"].as_i64().unwrap(),
@@ -434,6 +435,8 @@ async fn alarms_are_validated_and_listed_with_their_next_occurrence() {
     for (field, value) in [
         ("time", json!("6h45")),
         ("duration_min", json!(0)),
+        ("auto_off_min", json!(0)),
+        ("auto_off_min", json!(181)),
         ("devices", json!(["nope"])),
         ("days", json!([9])),
     ] {
@@ -449,9 +452,12 @@ async fn alarms_are_validated_and_listed_with_their_next_occurrence() {
 
     let mut off = alarm.clone();
     off["enabled"] = json!(false);
+    off["auto_off_min"] = json!(180);
     let uri = format!("/api/alarms/{}", saved["id"]);
     let (status, body) = send(&app, Method::PUT, &uri, off).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["auto_off_min"], 180);
+    assert_eq!(get(&app, "/api/alarms").await[0]["auto_off_min"], 180);
     assert_eq!(
         body["next_start_ms"],
         Value::Null,

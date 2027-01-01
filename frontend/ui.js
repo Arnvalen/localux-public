@@ -37,6 +37,9 @@ const ICONS = {
   edit: '<path d="M4 20h4l10.5-10.5-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
   trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  palette: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 1.9-.9 1.6-1.9-.4-1.3.3-2.4 1.7-2.4h1.9a3.3 3.3 0 0 0 3.3-3.4C20.4 7.5 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="11" cy="7.7" r="1.1" fill="currentColor" stroke="none"/><circle cx="15.7" cy="9.2" r="1.1" fill="currentColor" stroke="none"/>',
+  air: '<path d="M3 9h10.5a2.5 2.5 0 1 0-2.4-3.2M3 13h15a2.7 2.7 0 1 1-2.6 3.4M3 17h7.5a2 2 0 1 1-1.9 2.6"/>',
+  remote: '<rect x="7" y="3" width="10" height="18" rx="3"/><path d="M7 12h10M11 7.5h2M11 16.5h2"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
 };
 

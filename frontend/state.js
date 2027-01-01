@@ -5,10 +5,14 @@ const TOKEN_KEY = 'localux.token';
 export const state = {
   /** @type {Map<string, any>} */
   devices: new Map(),
+  /** Boutons et capteurs. @type {Map<string, any>} */
+  accessories: new Map(),
   rooms: [],
   scenes: [],
   alarms: [],
   curfews: [],
+  /** Extinction au départ : réglage et présence du téléphone. */
+  presence: null,
   runs: [],
   status: null,
 };
@@ -143,6 +147,25 @@ export async function loadDevices() {
   emit('devices');
 }
 
+/** Nouvel état d'un accessoire reçu en direct : ses actions, absentes du message, sont gardées. */
+export function setAccessory(accessory) {
+  const known = state.accessories.get(accessory.id);
+  if (!known) {
+    // Tout juste appairé : il figurait jusque-là parmi les lampes, le temps d'être reconnu.
+    Promise.all([loadAccessories(), loadDevices()]).catch(() => { /* la prochaine reconnexion recharge tout */ });
+    return;
+  }
+  const next = { ...accessory, actions: known.actions };
+  state.accessories.set(accessory.id, next);
+  emit('accessory', next);
+}
+
+export async function loadAccessories() {
+  const list = await call('/api/accessories');
+  state.accessories = new Map(list.map((a) => [a.id, a]));
+  emit('accessories');
+}
+
 export async function loadRooms() {
   state.rooms = await call('/api/rooms');
   emit('rooms');
@@ -163,13 +186,18 @@ export async function loadCurfews() {
   emit('curfews');
 }
 
+export async function loadPresence() {
+  state.presence = await call('/api/presence');
+  emit('presence');
+}
+
 export async function loadStatus() {
   state.status = await call('/api/status');
   emit('status');
 }
 
 export async function loadAll() {
-  await Promise.all([loadDevices(), loadRooms(), loadScenes(), loadAlarms(), loadCurfews(), loadStatus()]);
+  await Promise.all([loadDevices(), loadAccessories(), loadRooms(), loadScenes(), loadAlarms(), loadCurfews(), loadPresence(), loadStatus()]);
 }
 
 /** Pièce d'un appareil, s'il en a une. */

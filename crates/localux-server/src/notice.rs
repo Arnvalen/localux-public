@@ -10,5 +10,9 @@ pub enum Topic {
     Scenes,
     Alarms,
     Curfews,
+    /// Réglage de l'extinction au départ, départ ou retour du téléphone.
+    Presence,
     Devices,
+    /// Nom ou actions d'un bouton ou d'un capteur.
+    Accessories,
 }

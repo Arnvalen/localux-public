@@ -14,6 +14,8 @@ use crate::{
 
 /// Durée maximale d'un lever de soleil.
 pub const MAX_ALARM_MINUTES: u16 = 120;
+/// Délai maximal d'extinction après la pleine lumière.
+pub const MAX_ALARM_AUTO_OFF_MINUTES: u16 = 180;
 /// Nombre maximal d'appareils par réveil.
 pub const MAX_ALARM_DEVICES: usize = 20;
 /// Fondu d'allumage au début du réveil.
@@ -52,6 +54,9 @@ pub struct AlarmDefinition {
     pub days: Vec<u8>,
     /// Durée du lever de soleil, qui commence donc `duration_min` avant `time`.
     pub duration_min: u16,
+    /// Minutes à pleine lumière avant l'extinction automatique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_off_min: Option<u16>,
     pub devices: Vec<DeviceId>,
     #[serde(default = "one")]
     pub start_brightness_pct: u8,
@@ -96,6 +101,14 @@ impl AlarmDefinition {
             .ok_or_else(|| invalid("jours de 1 (lundi) à 7 (dimanche)"))?;
         if !(1..=MAX_ALARM_MINUTES).contains(&self.duration_min) {
             return Err(invalid(format!("durée de 1 à {MAX_ALARM_MINUTES} minutes")));
+        }
+        if self
+            .auto_off_min
+            .is_some_and(|min| !(1..=MAX_ALARM_AUTO_OFF_MINUTES).contains(&min))
+        {
+            return Err(invalid(format!(
+                "délai d'extinction de 1 à {MAX_ALARM_AUTO_OFF_MINUTES} minutes"
+            )));
         }
         let unique: BTreeSet<&DeviceId> = self.devices.iter().collect();
         if self.devices.is_empty()
@@ -257,6 +270,7 @@ mod tests {
             time: time.into(),
             days,
             duration_min,
+            auto_off_min: None,
             devices: vec![DeviceId::new("color"), DeviceId::new("white")],
             start_brightness_pct: 1,
             end_brightness_pct: 100,

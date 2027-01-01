@@ -170,7 +170,7 @@ Localux pilote lui-même les ampoules : la bibliothèque `matter-controller` tou
 |---|---|---|
 | `LOCALUX_BACKEND` | `matter` | Vraies ampoules (`sim` : ampoules simulées). |
 | `LOCALUX_MATTER_STARTUP` | `off` | Comportement des lampes au retour du courant, écrit sur chaque ampoule au démarrage du service : `off` (valeur du modèle), `previous`, `on`, `keep`. |
-| `LOCALUX_MATTER_DIR` | `/var/lib/localux/matter` (défaut) | `controller.bin` (fabric et appareils : **secret**, droits 0600, compte `localux`), `paa/` et `cd/` (certificats racines publics), `devices.json` (descriptions relevées, pour démarrer sans attendre le réseau). |
+| `LOCALUX_MATTER_DIR` | `/var/lib/localux/matter` (défaut) | `controller.bin` (fabric et appareils : **secret**, droits 0600, compte `localux`), `paa/` et `cd/` (certificats racines publics), `devices.json` et `accessories.json` (descriptions relevées des lampes, des boutons et capteurs, pour démarrer sans attendre le réseau). |
 
 **Certificats racines** (nécessaires pour appairer, pas pour piloter), extraits de l'instantané DCL de matter.js :
 
@@ -191,6 +191,16 @@ sudo systemctl start localux
 
 Compter une vingtaine de secondes par ampoule. `sudo /opt/localux/bin/localux matter list` (service arrêté) liste les appareils appairés. Le jeu de données Thread est lu par `ot-ctl` et n'est jamais affiché.
 
+**Appairer un bouton ou un capteur d'air** (**jamais essayé sur du vrai matériel**). Même commande, avec le code de l'appareil. Localux reconnaît seul s'il s'agit d'une lampe, d'un bouton ou d'un capteur ; l'appareil peut s'afficher quelques secondes comme une lampe « Déconnectée », le temps d'être lu. Une télécommande dort presque toujours : appuyer dessus juste avant et pendant l'appairage. Ensuite, dans l'application : *Réglages → Boutons et capteurs*, choisir l'action de chaque appui ; un appui sur la télécommande éclaire sa ligne à l'écran.
+
+À vérifier au premier essai, dans l'ordre :
+
+1. `journalctl -u localux -f` : « accessoire décrit », puis « accessoire suivi » ;
+2. chaque appui donne une seule ligne « appui », avec le bon bouton et le bon type ;
+3. délai entre l'appui et l'extinction, lampes allumées ;
+4. après un redémarrage du service, les anciens appuis sont « ignorés » et aucune lampe ne change ;
+5. le lendemain, sans y avoir touché, le premier appui agit encore (perte d'abonnement signalée par des utilisateurs de Home Assistant).
+
 **« bluetooth adapter unavailable (no adapters) ».** Le Bluetooth du Pi 3B (liaison série) rate parfois son initialisation au démarrage (`command 0x0c14 tx timeout` dans `dmesg`). Sans effet sur le pilotage (Thread), mais l'appairage est impossible. Réinitialiser le pilote sans redémarrer :
 
 ```bash
@@ -204,7 +214,7 @@ bluetoothctl show | grep Powered     # Powered: yes
 
 ## Contrôler la PWA servie par le Pi, depuis le PC
 
-`scripts/pwa-check.mjs` ouvre l'interface dans Edge ou Chrome, avec un profil jetable, et pilote les pièces, les scènes, les réveils, un couvre-feu et les raccourcis de l'icône : 35 contrôles avec les ampoules simulées, 33 avec les vraies (la coupure simulée est sautée). **Les vraies lampes s'éteignent et s'allument pendant l'essai.** Ce qu'il crée (préfixe « Contrôle ») est supprimé à la fin.
+`scripts/pwa-check.mjs` ouvre l'interface dans Edge ou Chrome, avec un profil jetable, et pilote les pièces, les scènes, les réveils, un couvre-feu et les raccourcis de l'icône : 47 contrôles avec les ampoules simulées. Avec les vraies, ceux qui simulent une coupure, un bouton, un capteur ou un téléphone sont sautés. **Les vraies lampes s'éteignent et s'allument pendant l'essai.** Ce qu'il crée (préfixe « Contrôle ») est supprimé à la fin.
 
 Le navigateur n'accepte que la clé du serveur du Pi, vérifiée d'abord contre la CA du Pi. Le magasin de certificats de Windows n'est pas modifié. Cet essai ne remplace pas celui du téléphone : installation de la CA sous Android, résolution de `.local`, bouton d'installation de Chrome.
 

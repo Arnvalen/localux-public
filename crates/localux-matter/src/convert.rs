@@ -1,7 +1,8 @@
-//! Conversions entre les unités du domaine et celles de Matter (clusters Level Control et Color
-//! Control). Sans dépendance au contrôleur : testées sur toutes les plateformes.
+//! Conversions entre les unités du domaine et celles de Matter (clusters Level Control, Color
+//! Control, Switch et mesures d'air). Sans dépendance au contrôleur : testées sur toutes les
+//! plateformes.
 
-use localux_domain::LightKind;
+use localux_domain::{LightKind, Press};
 
 /// Niveau Matter maximal (`CurrentLevel`, 1 à 254 pour une lampe).
 pub const MAX_LEVEL: u8 = 254;
@@ -80,9 +81,103 @@ pub fn kelvin_range(min_mireds: u16, max_mireds: u16) -> Option<(u16, u16)> {
         .then(|| (mireds_to_kelvin(max_mireds), mireds_to_kelvin(min_mireds)))
 }
 
+/// Type d'appareil Matter d'un bouton (« Generic Switch »).
+pub fn is_button(device_types: &[u32]) -> bool {
+    device_types.contains(&0x000F)
+}
+
+/// Type d'appareil Matter d'un capteur suivi : qualité de l'air, température ou humidité.
+pub fn is_sensor(device_types: &[u32]) -> bool {
+    [0x002C, 0x0302, 0x0307]
+        .iter()
+        .any(|t| device_types.contains(t))
+}
+
+/// Appui signalé par un évènement du cluster Switch, selon les fonctions du bouton (`FeatureMap`).
+/// Un bouton qui compte les appuis annonce le total à la fin de la série ; les autres se
+/// contentent du relâchement, ou à défaut de l'appui initial.
+pub fn press_of(features: u32, event: u32, presses: u64) -> Option<Press> {
+    const RELEASE: u32 = 1 << 2;
+    const MULTI_PRESS: u32 = 1 << 4;
+    match event {
+        0x02 => Some(Press::Long),
+        0x06 => match presses {
+            1 => Some(Press::Short),
+            2 => Some(Press::Double),
+            // 0 : série abandonnée ; au-delà de 2 : sans action possible.
+            _ => None,
+        },
+        0x03 if features & MULTI_PRESS == 0 => Some(Press::Short),
+        0x01 if features & (MULTI_PRESS | RELEASE) == 0 => Some(Press::Short),
+        _ => None,
+    }
+}
+
+/// Facteur vers les ppm d'une mesure de CO2, selon l'unité déclarée (ppm à défaut). `None` : unité
+/// sans conversion simple, la mesure est ignorée plutôt que fausse.
+pub fn co2_scale(unit: Option<u64>) -> Option<f32> {
+    match unit {
+        None | Some(0) => Some(1.0),
+        Some(1) => Some(1e-3),
+        _ => None,
+    }
+}
+
+/// Facteur vers les µg/m³ d'une mesure de particules (µg/m³ à défaut).
+pub fn pm25_scale(unit: Option<u64>) -> Option<f32> {
+    match unit {
+        None | Some(4) => Some(1.0),
+        Some(3) => Some(1e3),
+        Some(5) => Some(1e-3),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_is_reported_once_whatever_the_button_can_do() {
+        // BILRESA : appui, relâchement, appui long et série (bits 1 à 4).
+        let full = 0b1_1110;
+        let seen = |features, events: &[(u32, u64)]| -> Vec<Press> {
+            events
+                .iter()
+                .filter_map(|(e, n)| press_of(features, *e, *n))
+                .collect()
+        };
+        assert_eq!(seen(full, &[(1, 0), (3, 0), (6, 1)]), [Press::Short]);
+        assert_eq!(
+            seen(full, &[(1, 0), (3, 0), (1, 0), (5, 2), (3, 0), (6, 2)]),
+            [Press::Double]
+        );
+        assert_eq!(seen(full, &[(1, 0), (2, 0), (4, 0)]), [Press::Long]);
+        assert_eq!(seen(full, &[(6, 0)]), []);
+        assert_eq!(seen(full, &[(6, 3)]), []);
+        // Sans série : le relâchement ; sans relâchement : l'appui initial.
+        assert_eq!(seen(0b0_1110, &[(1, 0), (3, 0)]), [Press::Short]);
+        assert_eq!(seen(0b0_0010, &[(1, 0)]), [Press::Short]);
+    }
+
+    #[test]
+    fn concentrations_follow_the_declared_unit() {
+        assert_eq!(co2_scale(None), Some(1.0));
+        assert_eq!(co2_scale(Some(0)), Some(1.0));
+        assert_eq!(co2_scale(Some(3)), None, "mg/m³ : pas de conversion fixe");
+        assert_eq!(pm25_scale(Some(4)), Some(1.0));
+        assert_eq!(pm25_scale(Some(3)), Some(1000.0));
+        assert_eq!(pm25_scale(Some(0)), None);
+    }
+
+    #[test]
+    fn accessories_are_recognized_by_their_device_type() {
+        assert!(is_button(&[0x000F]) && !is_sensor(&[0x000F]));
+        assert!(is_sensor(&[0x002C]) && is_sensor(&[0x0302]) && !is_button(&[0x002C]));
+        for lamp in [0x0100, 0x0101, 0x010C, 0x010D] {
+            assert!(!is_button(&[lamp]) && !is_sensor(&[lamp]));
+        }
+    }
 
     #[test]
     fn level_and_percent_round_trip_on_the_bounds() {

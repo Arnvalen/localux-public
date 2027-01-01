@@ -1,5 +1,5 @@
-// Contrôles de la PWA servie par un Localux réel, dans Edge ou Chrome (profil jetable) : jeton, commandes, pièces, scènes, réveils,
-// couvre-feux, raccourcis de l'icône, direct, installabilité, hors ligne. Ce que le script crée (préfixe « Contrôle ») est
+// Contrôles de la PWA servie par un Localux réel, dans Edge ou Chrome (profil jetable) : jeton, commandes, pièces, boutons, capteurs,
+// scènes, réveils, couvre-feux, extinction au départ, raccourcis de l'icône, direct, installabilité, hors ligne. Ce que le script crée (préfixe « Contrôle ») est
 // supprimé à la fin.
 // Ne modifie pas le magasin de certificats de Windows ; ne vaut pas test sur Android (voir docs/DEPLOY.md).
 //
@@ -185,6 +185,94 @@ try {
   const both = (await api('/api/devices')).body.every((x) => x.state.on);
   check("l'interrupteur de la pièce allume les deux lampes", both === true);
 
+  // Teinte et couleur de toute la pièce : blanc pour les deux lampes, couleur pour la seule E14.
+  const lampStates = async () => [(await api(`/api/devices/${E14}`)).body.state, (await api(`/api/devices/${E27}`)).body.state];
+  const waitLamps = async (ok) => {
+    let states = await lampStates();
+    for (let i = 0; i < 20 && !ok(...states); i++) { await sleep(200); states = await lampStates(); }
+    return states;
+  };
+  await evalJs(inRoom(`r.querySelector('.room-tint').click();`));
+  await sleep(500);
+  await evalJs(`(() => { const s = document.getElementById('detail-temperature'); s.value = 3000; s.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  const near = (x, k) => x.color_mode === 'color_temperature' && Math.abs(x.color_temperature_k - k) <= 20;
+  let [tintA, tintB] = await waitLamps((a, b) => near(a, 3000) && near(b, 3000));
+  check('la teinte de la pièce règle les deux lampes à 3000 K', near(tintA, 3000) && near(tintB, 3000), `${tintA.color_temperature_k} et ${tintB.color_temperature_k} K`);
+  await clickText('#lamp-sheet .segmented button', 'Couleur');
+  await evalJs(`document.querySelector('#detail-color .chip.dot').click()`);
+  [tintA, tintB] = await waitLamps((a) => a.color_mode === 'color');
+  const plainNote = await evalJs(`document.querySelector('#detail-color .hint')?.textContent ?? ''`);
+  check('la couleur de la pièce colore l’E14, laisse l’E27 blanche et le dit',
+    tintA.color_mode === 'color' && near(tintB, 3000) && plainNote.startsWith('Sans couleur'), plainNote);
+  await evalJs(`document.getElementById('lamp-sheet').close()`);
+
+  // Boutons et capteurs : l'adaptateur simulé seulement, un vrai bouton ne peut pas être pressé d'ici.
+  if (backend === 'sim') {
+    const salon = (await api('/api/rooms')).body.find((x) => x.name === 'Contrôle salon').id;
+    const press = (button, kind) => api('/api/sim/accessories/sim-bilresa/press', { method: 'POST', body: JSON.stringify({ button, press: kind }) });
+    const readings = (co2) => api('/api/sim/accessories/sim-alpstuga', { method: 'PUT', body: JSON.stringify({ readings: { co2_ppm: co2, pm25_ugm3: 4, temperature_c: 21.5, humidity_pct: 45 } }) });
+    const openAccessory = async (index) => {
+      await evalJs(`document.getElementById('open-settings').click()`);
+      await sleep(400);
+      await evalJs(`(() => { const s = document.getElementById('settings-sheet'); const rows = [...s.querySelectorAll('.list-row')].filter((x) => /Télécommande|Capteur d/.test(x.textContent)); rows[${index}].querySelector('.icon-btn').click(); })()`);
+      await sleep(400);
+    };
+    await openAccessory(1);
+    const choices = await evalJs(`document.querySelectorAll('#button-sheet select').length`);
+    await evalJs(`(() => { document.querySelector('#button-sheet [data-press="1:short"] select').value = 'off:${salon}'; })()`);
+    await clickText('#button-sheet button', 'Enregistrer');
+    await sleep(800);
+    await press(1, 'short');
+    const [offA, offB] = await waitLamps((a, b) => !a.on && !b.on);
+    check('un appui sur le bouton éteint la pièce choisie', choices === 6 && !offA.on && !offB.on, `${choices} réglages, allumées ${offA.on}, ${offB.on}`);
+    await evalJs(`document.getElementById('settings-sheet').close()`);
+    await openAccessory(1);
+    const kept = await evalJs(`document.querySelector('#button-sheet [data-press="1:short"] select').value`);
+    await press(2, 'long');
+    await sleep(500);
+    const seen = await evalJs(`document.querySelector('#button-sheet .press-row.seen')?.dataset.press`);
+    check('l’action est relue, et un appui éclaire sa ligne dans la feuille', kept === `off:${salon}` && seen === '2:long', `${kept}, ${seen}`);
+    await evalJs(`document.getElementById('button-sheet').close(); document.getElementById('settings-sheet').close()`);
+
+    // Appareil tout juste reconnu comme capteur : d'abord affiché comme une lampe, il change de liste.
+    await evalJs(`(() => { const s = window.localux.state; s.accessories.delete('sim-alpstuga'); s.devices.set('fantome', { ...s.devices.get('${E27}'), id: 'fantome', name: 'Fantôme' }); })()`);
+    await readings(1600);
+    await sleep(800);
+    const moved = JSON.parse(await evalJs(`JSON.stringify([window.localux.state.devices.has('fantome'), !!document.querySelector('.air'), document.querySelectorAll('[data-id]').length])`));
+    check('un capteur tout juste reconnu quitte la liste des lampes', moved[0] === false && moved[1] === true && moved[2] === 2, JSON.stringify(moved));
+    await readings(1650);
+    await sleep(500);
+    const air = await evalJs(`document.querySelector('.air').textContent.replace(/\\s/g, ' ')`);
+    check('le CO₂ s’affiche en direct sur l’accueil, avec son niveau', air.includes('1 650') && air.includes('aérez'), air);
+    // Historique fabriqué dans la page seulement : le service en met 5 minutes à garder une première mesure.
+    await evalJs(`(() => {
+      const real = window.fetch; window.realFetch = real;
+      window.fetch = (path, init) => {
+        if (!String(path).includes('/history')) return real(path, init);
+        const to = Date.now(); const bucket = 300000; const from = to - 86400000;
+        const points = Array.from({ length: 288 }, (_, i) => ({ at_ms: from + i * bucket, co2_ppm: 700 + 5 * i, pm25_ugm3: 4, temperature_c: 21, humidity_pct: 45 }))
+          .filter((_, i) => i < 100 || i > 130);
+        return Promise.resolve(new Response(JSON.stringify({ from_ms: from, to_ms: to, bucket_ms: bucket, points }), { headers: { 'Content-Type': 'application/json' } }));
+      };
+    })()`);
+    await evalJs(`document.querySelector('.air').click()`);
+    await sleep(800);
+    await evalJs(`document.querySelector('#sensor-sheet svg[tabindex]').dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }))`);
+    await sleep(200);
+    const plot = JSON.parse(await evalJs(`JSON.stringify({ lines: document.querySelectorAll('#sensor-sheet .series').length, rows: document.querySelectorAll('#sensor-sheet tbody tr').length, limit: document.querySelector('#sensor-sheet .limit-name')?.textContent, tip: document.querySelector('#sensor-sheet .tip strong').textContent, wide: document.getElementById('sensor-sheet').scrollWidth > document.getElementById('sensor-sheet').clientWidth })`));
+    check('la courbe de CO₂ montre un trou sans mesure, le repère, la valeur choisie et le tableau',
+      plot.lines === 2 && plot.rows === 257 && /1\s400/.test(plot.limit) && /^2\s135/.test(plot.tip) && !plot.wide, JSON.stringify(plot));
+    await evalJs(`document.getElementById('sensor-sheet').close(); window.fetch = window.realFetch`);
+    await readings(850);
+  } else {
+    console.log('INFO  boutons et capteurs simulés : sans objet avec le backend réel');
+  }
+  // Aucun « null » affiché à la place d'un élément absent.
+  await evalJs(`document.getElementById('open-settings').click()`);
+  await sleep(400);
+  check('aucun texte « null » ni « undefined » à l’écran', (await evalJs(`/\\b(null|undefined)\\b/.test(document.body.innerText)`)) === false);
+  await evalJs(`document.getElementById('settings-sheet').close()`);
+
   // Modèle « Savane » depuis la pièce : créé et activé, couleur sur l'E14, blanc sur l'E27.
   await evalJs(inRoom(`[...r.querySelectorAll('.scene-play')].find((b) => b.textContent.includes('Savane')).click();`));
   await sleep(500);
@@ -233,10 +321,18 @@ try {
   await clickText('#view-reveils button', 'Nouveau réveil');
   await sleep(500);
   await evalJs(`(() => { const n = document.querySelector('#alarm-sheet input[type=text]'); n.value = 'Contrôle réveil'; n.dispatchEvent(new Event('input')); })()`);
+  check('la minuterie du nouveau réveil est désactivée par défaut', (await evalJs(`document.getElementById('alarm-auto-off').value`)) === '');
+  await evalJs(`document.getElementById('alarm-auto-off').value = '20'`);
   await clickText('#alarm-sheet button', 'Enregistrer');
   await sleep(1500);
   const alarm = await evalJs(`(() => { const a = [...document.querySelectorAll('.alarm')].find((x) => x.textContent.includes('Contrôle réveil')); return a ? a.querySelector('.alarm-next').textContent : null; })()`);
   check('le réveil apparaît avec sa prochaine occurrence', typeof alarm === 'string' && alarm.startsWith('Prochain'), alarm ?? 'absent');
+  const alarmCard = `Array.from(document.querySelectorAll('.alarm')).find((x) => x.textContent.includes('Contrôle réveil'))`;
+  const timerOnCard = await evalJs(`${alarmCard}?.textContent.includes('Extinction après 20 min')`);
+  await evalJs(`${alarmCard}?.querySelector('.alarm-open').click()`);
+  const savedTimer = await evalJs(`document.getElementById('alarm-auto-off')?.value`);
+  check('la minuterie est enregistrée, affichée sur la carte et restaurée dans le formulaire', timerOnCard === true && savedTimer === '20');
+  await evalJs(`document.getElementById('alarm-sheet').close()`);
   check('aucun défilement horizontal à 412 px (onglet Horaires)', (await evalJs('document.documentElement.scrollWidth <= window.innerWidth')) === true);
 
   // Couvre-feu sur la seule pièce du contrôle (les pièces existantes sont décochées), prochaine extinction affichée.
@@ -259,6 +355,36 @@ try {
     typeof curfew === 'string' && curfew.startsWith('Prochaine extinction') && JSON.stringify(saved?.rooms) === JSON.stringify([salonId]),
     `${curfew ?? 'absent'} ; pièces ${JSON.stringify(saved?.rooms)}`);
   if (saved) await api(`/api/curfews/${saved.id}`, { method: 'DELETE' });
+
+  // Extinction au départ : le réglage est unique, un réglage existant n'est jamais touché (backend simulé seulement).
+  if (backend === 'sim') {
+    await api('/api/sim/presence', { method: 'PUT', body: '{"sighting":"seen"}' });
+    await clickText('#view-reveils button', 'Configurer');
+    await sleep(500);
+    await evalJs(`(() => {
+      const s = document.getElementById('presence-sheet');
+      const n = s.querySelector('input[type=text]'); n.value = '192.168.1.20'; n.dispatchEvent(new Event('input'));
+      s.querySelector('.segmented button[data-value="15"]').click();
+      for (const label of s.querySelectorAll('.checklist label')) {
+        const box = label.querySelector('input[type=checkbox]');
+        if (box.checked !== (label.querySelector('span').textContent === 'Contrôle salon')) box.click();
+      }
+    })()`);
+    await clickText('#presence-sheet button', 'Enregistrer');
+    await sleep(1500);
+    const presence = (await api('/api/presence')).body;
+    const shown = await evalJs(`document.querySelector('.presence')?.textContent ?? null`);
+    check("l'extinction au départ est enregistrée et la carte dit que le téléphone est vu",
+      presence.enabled === true && presence.phone === '192.168.1.20' && presence.delay_min === 15
+        && JSON.stringify(presence.rooms) === JSON.stringify([salonId]) && shown?.includes('Téléphone vu sur le Wi-Fi') === true, shown ?? 'absente');
+    await evalJs(`document.querySelector('.presence .switch').click()`);
+    await sleep(1000);
+    check("l'interrupteur de la carte désactive l'extinction au départ",
+      (await api('/api/presence')).body.enabled === false && (await evalJs(`document.querySelector('.presence .alarm-next').textContent`)) === 'Désactivé');
+    await api('/api/presence', { method: 'PUT', body: '{"enabled":false,"phone":null,"delay_min":10,"rooms":[]}' });
+  } else {
+    console.log('INFO  extinction au départ : réglage existant laissé tel quel');
+  }
   await evalJs(`location.hash = '#maison'`);
   await sleep(300);
 

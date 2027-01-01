@@ -1,12 +1,13 @@
 // Localux — point d'entrée : navigation, accueil par pièce, cartes de lampes, réglages, direct.
 
+import { accessoryChanged, accessoryList, airCards, showPress } from './accessories.js';
 import { renderAlarmsView } from './alarms.js';
 import { createDeliveryNotes, createOutbox } from './commands.js';
 import { css, hexToRgb, kelvinToRgb, lampRgb, luminance, xyToRgb } from './color.js';
 import { refreshRuns, renderScenesView, roomSceneStrip, runsBanner } from './scenes.js';
 import {
-  call, forgetToken, loadAll, loadAlarms, loadCurfews, loadDevices, loadRooms, loadScenes, loadStatus, readEvents,
-  roomOf, setDevice, state, subscribe,
+  call, emit, forgetToken, loadAccessories, loadAll, loadAlarms, loadCurfews, loadDevices, loadPresence, loadRooms, loadScenes, loadStatus,
+  readEvents, roomOf, setAccessory, setDevice, state, subscribe,
 } from './state.js';
 import {
   attempt, colorWheel, el, field, icon, iconButton, openSheet, segmented, sheet, slider, switchInput, throttle, toast,
@@ -147,11 +148,12 @@ function roomSection(room) {
     type: 'range', class: 'room-bri', min: 1, max: 100, 'aria-label': `Luminosité de ${room.name}`,
     oninput: () => { section.style.setProperty('--pct', `${bri.value}%`); sendBri(Number(bri.value)); },
   });
+  const tint = iconButton('palette', `Teinte et couleur de ${room.name}`, () => openRoomSheet(room.id), 'icon-btn room-tint');
   const grid = el('div', { class: 'lamp-grid' });
   const section = el('section', { class: 'room', dataset: { room: room.id } },
-    el('header', { class: 'room-head' }, el('div', {}, el('h2', {}, room.name), sub), toggle),
+    el('header', { class: 'room-head' }, el('div', {}, el('h2', {}, room.name), sub), tint, toggle),
     bri, roomSceneStrip(room), grid);
-  roomHeads.set(room.id, { room, sub, toggle, bri, section });
+  roomHeads.set(room.id, { room, sub, toggle, tint, bri, section });
   for (const id of room.devices) {
     const d = state.devices.get(id);
     if (d) grid.append(cardFor(d));
@@ -160,25 +162,25 @@ function roomSection(room) {
 }
 
 function updateRoomHeads() {
-  for (const { room, sub, toggle, bri, section } of roomHeads.values()) {
+  for (const { room, sub, toggle, tint, bri, section } of roomHeads.values()) {
     const devices = room.devices.map((id) => state.devices.get(id)).filter(Boolean);
-    const lit = devices.filter((d) => d.state.on && d.availability === 'connected');
+    const lit = devices.filter(isLit);
     sub.textContent = !devices.length
       ? 'Aucune lampe'
       : lit.length ? `${lit.length} allumée${lit.length > 1 ? 's' : ''} sur ${devices.length}` : 'Tout est éteint';
     toggle.checked = lit.length > 0;
     toggle.disabled = !devices.some((d) => d.availability === 'connected');
+    tint.hidden = !devices.some((d) => d.capabilities.color || d.capabilities.color_temperature);
     const dimmable = devices.filter((d) => d.capabilities.brightness);
     bri.hidden = !dimmable.length;
     if (document.activeElement !== bri && lit.length) {
       bri.value = Math.round(lit.reduce((n, d) => n + (d.state.brightness_pct ?? 100), 0) / lit.length);
     }
     section.style.setProperty('--pct', `${bri.value}%`);
-    const colors = lit.map((d) => css(lampRgb(d.state)));
     section.dataset.lit = String(lit.length > 0);
-    section.style.setProperty('--room-glow', colors.length ? `linear-gradient(90deg, ${colors.join(', ')}${colors.length === 1 ? `, ${colors[0]}` : ''})` : 'none');
+    section.style.setProperty('--room-glow', litGradient(lit));
   }
-  const anyOn = [...state.devices.values()].some((d) => d.state.on && d.availability === 'connected');
+  const anyOn = [...state.devices.values()].some(isLit);
   const quick = $('#all-off');
   if (quick) quick.hidden = !anyOn;
 }
@@ -190,6 +192,7 @@ function renderHome() {
     el('div', { class: 'quick' },
       el('button', { type: 'button', id: 'all-off', class: 'btn small', onclick: allOff, hidden: true }, icon('power'), 'Tout éteindre')),
     runsBanner(),
+    airCards(),
   ];
   for (const room of state.rooms) parts.push(roomSection(room));
   const others = [...state.devices.values()].filter((d) => !roomOf(d.id));
@@ -205,49 +208,90 @@ function renderHome() {
   updateRoomHeads();
 }
 
-// ------------------------------------------------------- réglage d'une lampe
+// -------------------------------------------- réglage d'une lampe ou d'une pièce
 
-let lampSheetId = null;
-let lampSheetRefresh = null;
+let lightSheet = null;
 
 function openLampSheet(id) {
   const d = state.devices.get(id);
   if (!d) return;
-  lampSheetId = id;
+  openLightSheet({
+    title: () => state.devices.get(id)?.name ?? d.name,
+    detail: kindLabel(d),
+    devices: () => [state.devices.get(id)].filter(Boolean),
+    send: (patch) => sendState(id, patch),
+  });
+}
+
+/** Mêmes réglages pour toute la pièce : chaque lampe prend ce qu'elle sait faire (côté service). */
+function openRoomSheet(roomId) {
+  const room = () => state.rooms.find((r) => r.id === roomId);
+  const devices = () => (room()?.devices ?? []).map((id) => state.devices.get(id)).filter(Boolean);
+  const n = devices().length;
+  openLightSheet({
+    title: () => room()?.name ?? 'Pièce',
+    detail: `${n} lampe${n > 1 ? 's' : ''} réglée${n > 1 ? 's' : ''} ensemble`,
+    devices,
+    send: (patch) => sendRoom(roomId, patch),
+  });
+}
+
+/** Plage de blancs couverte par au moins une lampe ; chacune s'arrête à ses propres limites. */
+function whiteRange(devices) {
+  const ranges = devices.map((d) => d.capabilities.color_temperature).filter(Boolean);
+  if (!ranges.length) return null;
+  return { min_k: Math.min(...ranges.map((r) => r.min_k)), max_k: Math.max(...ranges.map((r) => r.max_k)) };
+}
+
+const isLit = (d) => d.state.on && d.availability === 'connected';
+const mean = (values) => (values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null);
+
+/** Dégradé des couleurs allumées ; une seule couleur donne un aplat. */
+function litGradient(lit) {
+  const colors = lit.map((d) => css(lampRgb(d.state)));
+  return colors.length ? `linear-gradient(90deg, ${[...colors, colors.at(-1)].join(', ')})` : 'none';
+}
+
+function openLightSheet(target) {
+  const devices = target.devices();
+  if (!devices.length) return;
+  const { send } = target;
   const s = sheet('lamp-sheet');
-  const caps = d.capabilities;
   const glow = el('span', { class: 'hero-glow', 'aria-hidden': 'true' });
   const statusText = el('span', { class: 'hero-status' });
-  const power = switchInput({ 'aria-label': 'Allumer ou éteindre', onchange: () => sendState(id, { on: power.checked }) });
-  const sendBri = throttle((v) => sendState(id, { brightness_pct: v }), 150);
-  const bri = slider({ min: 1, max: 100, value: d.state.brightness_pct ?? 100, label: 'Luminosité', format: (v) => `${v} %`, oninput: sendBri });
+  const power = switchInput({ 'aria-label': 'Allumer ou éteindre', onchange: () => send({ on: power.checked }) });
+  const sendBri = throttle((v) => send({ brightness_pct: v }), 150);
+  const bri = slider({ min: 1, max: 100, value: 100, label: 'Luminosité', format: (v) => `${v} %`, oninput: sendBri });
   bri.input.id = 'detail-brightness';
-  bri.row.hidden = !caps.brightness;
+  bri.row.hidden = !devices.some((d) => d.capabilities.brightness);
 
-  const range = caps.color_temperature;
-  const sendK = throttle((v) => sendState(id, { color_temperature_k: v }), 150);
-  const temp = range ? slider({ min: range.min_k, max: range.max_k, step: 50, value: d.state.color_temperature_k ?? range.min_k, cls: 'temp', label: 'Blanc', format: (v) => `${v} K`, oninput: sendK }) : null;
+  const range = whiteRange(devices);
+  const sendK = throttle((v) => send({ color_temperature_k: v }), 150);
+  const temp = range ? slider({ min: range.min_k, max: range.max_k, step: 50, value: range.min_k, cls: 'temp', label: 'Blanc', format: (v) => `${v} K`, oninput: sendK }) : null;
   if (temp) temp.input.id = 'detail-temperature';
   const presets = range ? el('div', { class: 'chips' }, WHITE_PRESETS
     .filter(([k]) => k >= range.min_k - 100 && k <= range.max_k + 100)
     .map(([k, label]) => {
       const value = Math.min(range.max_k, Math.max(range.min_k, k));
-      const b = el('button', { type: 'button', class: 'chip white', onclick: () => sendState(id, { color_temperature_k: value }) }, label);
+      const b = el('button', { type: 'button', class: 'chip white', onclick: () => send({ color_temperature_k: value }) }, label);
       b.style.setProperty('--chip', css(kelvinToRgb(value)));
       return b;
     })) : null;
   const white = range ? el('div', { class: 'panel', id: 'detail-white' }, temp.row, presets) : null;
 
-  const sendColor = throttle((rgb) => sendState(id, { color_srgb: rgb }), 150);
-  const wheel = caps.color ? colorWheel(sendColor) : null;
-  const color = caps.color ? el('div', { class: 'panel', id: 'detail-color' }, wheel.node,
+  const colored = devices.filter((d) => d.capabilities.color);
+  const plain = devices.filter((d) => !d.capabilities.color);
+  const sendColor = throttle((rgb) => send({ color_srgb: rgb }), 150);
+  const wheel = colored.length ? colorWheel(sendColor) : null;
+  const color = wheel ? el('div', { class: 'panel', id: 'detail-color' }, wheel.node,
     el('div', { class: 'chips' }, QUICK_COLORS.map((hex) => {
-      const b = el('button', { type: 'button', class: 'chip dot', 'aria-label': `Couleur ${hex}`, onclick: () => { wheel.set(hexToRgb(hex)); sendState(id, { color_srgb: hexToRgb(hex) }); } });
+      const b = el('button', { type: 'button', class: 'chip dot', 'aria-label': `Couleur ${hex}`, onclick: () => { wheel.set(hexToRgb(hex)); send({ color_srgb: hexToRgb(hex) }); } });
       b.style.setProperty('--chip', hex);
       return b;
-    }))) : null;
+    })),
+    plain.length ? el('p', { class: 'hint' }, `Sans couleur, donc inchangée${plain.length > 1 ? 's' : ''} : ${plain.map((d) => d.name).join(', ')}.`) : null) : null;
 
-  let tab = d.state.color_mode === 'color' && caps.color ? 'color' : 'white';
+  let tab = wheel && (!white || colored.some((d) => isLit(d) && d.state.color_mode === 'color')) ? 'color' : 'white';
   const showTab = () => {
     if (white) white.hidden = tab !== 'white';
     if (color) color.hidden = tab !== 'color';
@@ -255,40 +299,55 @@ function openLampSheet(id) {
   const tabs = white && color ? segmented([['white', 'Blanc'], ['color', 'Couleur']], tab, (v) => { tab = v; showTab(); }, 'Mode') : null;
   const unavailable = el('p', { class: 'notice warn', hidden: true });
 
-  s.title.textContent = d.name;
-  s.body.replaceChildren(
-    el('div', { class: 'hero' }, glow, el('div', { class: 'hero-text' }, statusText, el('small', {}, kindLabel(d))), power),
+  s.body.replaceChildren(...[
+    el('div', { class: 'hero' }, glow, el('div', { class: 'hero-text' }, statusText, el('small', {}, target.detail)), power),
     unavailable, bri.row, tabs, white, color,
-  );
+  ].filter(Boolean));
   s.foot.replaceChildren();
   showTab();
 
-  lampSheetRefresh = (dev) => {
-    const connected = dev.availability === 'connected';
-    s.title.textContent = dev.name;
-    power.checked = dev.state.on;
-    power.disabled = !connected;
+  const refresh = () => {
+    const now = target.devices();
+    const reachable = now.filter((d) => d.availability === 'connected');
+    const lit = now.filter(isLit);
+    // Une pièce affiche ses lampes allumées ; toutes éteintes, le dernier réglage de chacune.
+    const shown = lit.length ? lit : now;
+    s.title.textContent = target.title();
+    power.checked = devices.length > 1 ? lit.length > 0 : Boolean(now[0]?.state.on);
+    power.disabled = !reachable.length;
     for (const input of s.body.querySelectorAll('input[type=range], .chip, .wheel')) {
-      input.toggleAttribute('disabled', !connected);
-      input.classList.toggle('disabled', !connected);
+      input.toggleAttribute('disabled', !reachable.length);
+      input.classList.toggle('disabled', !reachable.length);
     }
-    unavailable.hidden = connected;
-    unavailable.textContent = `${BADGES[dev.availability]} : les commandes sont suspendues.`;
-    statusText.textContent = !connected ? BADGES[dev.availability] : dev.state.on ? 'Allumée' : 'Éteinte';
-    if (document.activeElement !== bri.input && dev.state.brightness_pct != null) {
-      bri.input.value = dev.state.brightness_pct;
-      bri.out.textContent = `${dev.state.brightness_pct} %`;
+    const missing = now.filter((d) => d.availability !== 'connected');
+    unavailable.hidden = !missing.length;
+    unavailable.textContent = !missing.length ? '' : !reachable.length
+      ? `${BADGES[missing[0].availability]} : les commandes sont suspendues.`
+      : `Ne répond pas : ${missing.map((d) => d.name).join(', ')}.`;
+    if (now.length === 1) {
+      statusText.textContent = !reachable.length ? BADGES[now[0].availability] : lit.length ? 'Allumée' : 'Éteinte';
+    } else {
+      statusText.textContent = lit.length ? `${lit.length} allumée${lit.length > 1 ? 's' : ''} sur ${now.length}` : 'Tout est éteint';
     }
-    if (temp && document.activeElement !== temp.input && dev.state.color_temperature_k != null) {
-      temp.input.value = dev.state.color_temperature_k;
-      temp.out.textContent = `${dev.state.color_temperature_k} K`;
+    const level = mean(shown.map((d) => d.state.brightness_pct).filter((v) => v != null));
+    if (document.activeElement !== bri.input && level != null) {
+      bri.input.value = level;
+      bri.out.textContent = `${level} %`;
     }
-    if (wheel && dev.state.color && !wheel.node.matches(':active')) wheel.set(xyToRgb(dev.state.color));
-    glow.style.background = dev.state.on && connected ? css(lampRgb(dev.state)) : 'transparent';
-    glow.dataset.on = String(dev.state.on && connected);
+    const kelvins = shown.filter((d) => d.state.color_mode !== 'color').map((d) => d.state.color_temperature_k).filter((v) => v != null);
+    const kelvin = mean(kelvins.length ? kelvins : shown.map((d) => d.state.color_temperature_k).filter((v) => v != null));
+    if (temp && document.activeElement !== temp.input && kelvin != null) {
+      temp.input.value = kelvin;
+      temp.out.textContent = `${kelvin} K`;
+    }
+    const painted = shown.find((d) => d.state.color && d.state.color_mode === 'color') ?? shown.find((d) => d.state.color);
+    if (wheel && painted && !wheel.node.matches(':active')) wheel.set(xyToRgb(painted.state.color));
+    glow.style.background = lit.length ? litGradient(lit) : 'transparent';
+    glow.dataset.on = String(lit.length > 0);
   };
-  lampSheetRefresh(d);
-  s.dialog.addEventListener('close', () => { lampSheetId = null; }, { once: true });
+  refresh();
+  lightSheet = { shows: (id) => target.devices().some((d) => d.id === id), refresh };
+  s.dialog.addEventListener('close', () => { lightSheet = null; }, { once: true });
   openSheet(s);
 }
 
@@ -317,7 +376,7 @@ function openRoomEditor(room) {
     return el('label', { class: 'check' }, box, el('span', {}, d.name), el('small', {}, note));
   }));
   s.body.replaceChildren(field('Nom', name), el('div', { class: 'field' }, el('span', { class: 'field-label' }, 'Lampes'), list),
-    el('p', { class: 'hint' }, 'Une lampe appartient à une seule pièce. Supprimer une pièce supprime aussi ses scènes et la retire des couvre-feux.'));
+    el('p', { class: 'hint' }, 'Une lampe appartient à une seule pièce. Supprimer une pièce supprime aussi ses scènes et la retire des couvre-feux et des boutons.'));
   let armed = false;
   const remove = room ? el('button', {
     type: 'button', class: 'btn danger',
@@ -393,10 +452,11 @@ function renderSettings(s) {
     return el('div', { class: 'list-row' }, el('strong', {}, d.name), select);
   })) : null;
 
-  s.body.replaceChildren(
+  s.body.replaceChildren(...[
     el('h3', { class: 'sub' }, 'Pièces'), rooms,
     el('button', { type: 'button', class: 'btn wide', onclick: () => openRoomEditor(null) }, icon('plus'), 'Nouvelle pièce'),
     el('h3', { class: 'sub' }, 'Lampes'), lamps,
+    el('h3', { class: 'sub' }, 'Boutons et capteurs'), accessoryList(),
     el('h3', { class: 'sub' }, 'Service'), info,
     sim ? el('h3', { class: 'sub' }, 'Simulation') : null, sim,
     el('h3', { class: 'sub' }, 'Accès'),
@@ -404,7 +464,7 @@ function renderSettings(s) {
       type: 'button', class: 'btn ghost wide',
       onclick: () => { forgetToken(); toast('Jeton oublié sur ce téléphone.'); location.reload(); },
     }, 'Oublier le jeton sur ce téléphone'),
-  );
+  ].filter(Boolean));
 }
 
 let settingsOpen = false;
@@ -441,19 +501,26 @@ function render(view = currentView) {
   else if (view === 'reveils') renderAlarmsView($('#view-reveils'));
 }
 
+/** Changements fréquents : ils ne reconstruisent ni la page ni les réglages ouverts. */
+const LIVE = new Set(['device', 'accessory', 'press']);
+
 subscribe((topic, detail) => {
   if (topic === 'device') {
     const card = cards.get(detail.id);
     if (card) paintCard(card, detail);
     updateRoomHeads();
-    if (lampSheetId === detail.id) lampSheetRefresh?.(detail);
+    if (lightSheet?.shows(detail.id)) lightSheet.refresh();
+  } else if (topic === 'accessory') {
+    accessoryChanged(detail);
+  } else if (topic === 'press') {
+    showPress(detail);
   } else if (topic === 'status') {
     // L'heure et la synchronisation ne concernent que les réveils.
     if (currentView === 'reveils') render();
   } else {
     render();
   }
-  if (settingsOpen && topic !== 'device') renderSettings(sheet('settings-sheet', { full: true }));
+  if (settingsOpen && !LIVE.has(topic)) renderSettings(sheet('settings-sheet', { full: true }));
 });
 
 // ------------------------------------------------------------ direct
@@ -464,7 +531,7 @@ function setConn(label, value) {
   c.dataset.state = value;
 }
 
-const RELOAD = { rooms: loadRooms, scenes: loadScenes, alarms: loadAlarms, curfews: loadCurfews, devices: loadDevices };
+const RELOAD = { rooms: loadRooms, scenes: loadScenes, alarms: loadAlarms, curfews: loadCurfews, presence: loadPresence, devices: loadDevices, accessories: loadAccessories };
 
 function handleEvent(raw) {
   let name = 'message';
@@ -479,6 +546,10 @@ function handleEvent(raw) {
     attempt(loadAll);
   } else if (name === 'device' && payload?.device) {
     setDevice(payload.device);
+  } else if (name === 'accessory' && payload?.accessory) {
+    setAccessory(payload.accessory);
+  } else if (name === 'press' && payload) {
+    emit('press', payload);
   } else if (name === 'runs' && Array.isArray(payload)) {
     state.runs = payload;
     refreshRuns();

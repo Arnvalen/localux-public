@@ -6,14 +6,20 @@
 //! vers `matterjs-server`, derrière la même interface.
 
 #[cfg(feature = "matter")]
+mod accessory;
+#[cfg(feature = "matter")]
 mod controller;
 pub mod convert;
 mod files;
+pub mod press;
 pub mod redact;
 mod sim;
 
 use async_trait::async_trait;
-use localux_domain::{Availability, DeviceEvent, DeviceId, DeviceSnapshot, LightCommand};
+use localux_domain::{
+    AccessoryEvent, AccessorySnapshot, Availability, DeviceEvent, DeviceId, DeviceSnapshot,
+    LightCommand,
+};
 use tokio::sync::broadcast;
 
 pub use files::write_atomic;
@@ -91,4 +97,11 @@ pub trait MatterBackend: Send + Sync + 'static {
 
     /// Flux des changements d'état et de disponibilité.
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent>;
+
+    /// Boutons et capteurs connus. Sans implémentation par défaut, comme le flux ci-dessous : un
+    /// relais qui les oublierait les ferait disparaître sans erreur.
+    async fn accessories(&self) -> Result<Vec<AccessorySnapshot>, BackendError>;
+
+    /// Flux des appuis, des mesures et de la disponibilité des accessoires.
+    fn subscribe_accessories(&self) -> broadcast::Receiver<AccessoryEvent>;
 }

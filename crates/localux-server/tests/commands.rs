@@ -15,7 +15,10 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use localux_domain::{Availability, ColorXy, DeviceEvent, DeviceId, DeviceSnapshot, LightCommand};
+use localux_domain::{
+    AccessoryEvent, AccessorySnapshot, Availability, ColorXy, DeviceEvent, DeviceId,
+    DeviceSnapshot, LightCommand,
+};
 use localux_matter::{BackendError, MatterBackend, SimBackend};
 use localux_server::commands::{CommandBus, QueueConfig};
 use localux_store::{CommandPhase, Store};
@@ -187,6 +190,12 @@ impl MatterBackend for Probe {
     }
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.sim.subscribe()
+    }
+    async fn accessories(&self) -> Result<Vec<AccessorySnapshot>, BackendError> {
+        self.sim.accessories().await
+    }
+    fn subscribe_accessories(&self) -> broadcast::Receiver<AccessoryEvent> {
+        self.sim.subscribe_accessories()
     }
 }
 

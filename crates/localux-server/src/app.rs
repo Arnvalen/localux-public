@@ -20,11 +20,12 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use jiff::tz::TimeZone;
 use localux_domain::{
-    AlarmError, Availability, Capabilities, CommandError, CurfewError, DeviceEvent, DeviceId,
-    DeviceSnapshot, NameError, RoomError, SceneError, StateRequest, normalize_name,
+    AccessoryEvent, AccessorySnapshot, AlarmError, Availability, BindingError, Capabilities,
+    CommandError, CurfewError, DeviceEvent, DeviceId, DeviceSnapshot, NameError, PresenceError,
+    RoomError, SceneError, StateRequest, normalize_name,
 };
 use localux_matter::{BackendError, MatterBackend, SimBackend};
-use localux_store::{Store, StoreError};
+use localux_store::{Store, StoreError, StoredRun};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
@@ -37,7 +38,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::commands::{self, CommandBus, QueueConfig};
 use crate::engine::{Engine, RunSource, StartRun, restrict_plan};
 use crate::notice::Topic;
-use crate::{catalog, web};
+use crate::{accessories, catalog, presence, web};
 
 const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; \
                    frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -84,6 +85,7 @@ pub struct AppState {
     pub(crate) notices: broadcast::Sender<Topic>,
     /// Réveils ou couvre-feux modifiés : l'ordonnanceur recalcule sa prochaine échéance.
     pub(crate) schedule_changed: Arc<Notify>,
+    pub(crate) presence: Arc<presence::Monitor>,
 }
 
 impl AppState {
@@ -118,10 +120,24 @@ impl AppState {
             tracing::error!(error = %e, "reprise des commandes impossible");
         }
         let backend: Arc<dyn MatterBackend> = commands.clone();
+        let (saved_alarms, saved_scenes): (Vec<_>, Vec<_>) = store
+            .runs()
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "exécutions à reprendre illisibles");
+                Vec::new()
+            })
+            .into_iter()
+            .partition(|row| {
+                matches!(
+                    serde_json::from_str(&row.source),
+                    Ok(RunSource::Alarm { .. })
+                )
+            });
         let state = Self {
-            engine: Engine::spawn(backend.clone(), store.clone()),
+            engine: Engine::spawn(backend.clone(), store.clone(), &saved_alarms),
             backend,
             commands,
+            presence: Arc::new(presence::Monitor::new(sim.is_some())),
             sim,
             token: token.map(Arc::from),
             started: Instant::now(),
@@ -132,7 +148,7 @@ impl AppState {
             notices: broadcast::channel(16).0,
             schedule_changed: Arc::new(Notify::new()),
         };
-        state.resume_runs().await;
+        state.resume_scenes(saved_scenes).await;
         Scheduler {
             store: state.store.clone(),
             engine: state.engine.clone(),
@@ -142,47 +158,21 @@ impl AppState {
             changed: state.schedule_changed.clone(),
             notices: state.notices.clone(),
         }
-        .spawn();
+        .spawn(saved_alarms);
+        accessories::spawn(&state);
+        presence::spawn(&state);
         state
     }
 
-    /// Reprend, à leur position, les scènes et réveils qui tournaient avant l'arrêt du service.
-    async fn resume_runs(&self) {
-        let runs = match self.store.runs() {
-            Ok(runs) => runs,
-            Err(e) => {
-                tracing::warn!(error = %e, "exécutions à reprendre illisibles");
-                return;
-            }
-        };
+    async fn resume_scenes(&self, runs: Vec<StoredRun>) {
         let now_ms = self.clock.now().as_millisecond();
         for stored in runs {
-            let source = serde_json::from_str::<RunSource>(&stored.source).ok();
-            let found = match &source {
-                Some(RunSource::Scene { scene_id }) => self
-                    .store
-                    .scene(*scene_id)
-                    .ok()
-                    .flatten()
-                    .map(|s| (s.definition.name.clone(), s.definition.plan())),
-                Some(RunSource::Alarm { alarm_id, .. }) => {
-                    match self.store.alarm(*alarm_id).ok().flatten() {
-                        Some(alarm) => {
-                            let duration_ms = u32::from(alarm.definition.duration_min) * 60_000;
-                            let scene = crate::alarms::sunrise(
-                                self.backend.as_ref(),
-                                &alarm.definition,
-                                duration_ms,
-                            )
-                            .await;
-                            Some((alarm.definition.name.clone(), scene.plan()))
-                        }
-                        None => None,
-                    }
-                }
-                Some(RunSource::Preview) | None => None,
+            let Ok(source @ RunSource::Scene { scene_id }) = serde_json::from_str(&stored.source)
+            else {
+                let _ = self.store.delete_run(stored.id);
+                continue;
             };
-            let (Some(source), Some((name, plan))) = (source, found) else {
+            let Some(scene) = self.store.scene(scene_id).ok().flatten() else {
                 let _ = self.store.delete_run(stored.id);
                 continue;
             };
@@ -190,9 +180,9 @@ impl AppState {
             let resumed = self
                 .engine
                 .start(StartRun {
-                    name,
+                    name: scene.definition.name.clone(),
                     source,
-                    plan: restrict_plan(plan, &stored.devices),
+                    plan: restrict_plan(scene.definition.plan(), &stored.devices),
                     origin_ms: stored.origin_ms,
                     elapsed_ms,
                     stored_id: Some(stored.id),
@@ -217,15 +207,38 @@ impl AppState {
                 state_read: command.state_read,
             });
         }
-        if let Some(name) = self
-            .names
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&snapshot.id)
-        {
-            snapshot.name.clone_from(name);
-        }
+        self.rename(&snapshot.id, &mut snapshot.name);
         snapshot
+    }
+
+    pub(crate) fn named_accessory(&self, mut accessory: AccessorySnapshot) -> AccessorySnapshot {
+        self.rename(&accessory.id, &mut accessory.name);
+        accessory
+    }
+
+    /// Remplace le nom relevé sur l'appareil par celui qu'a donné l'utilisateur.
+    fn rename(&self, id: &DeviceId, name: &mut String) {
+        let names = self.names.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(chosen) = names.get(id) {
+            name.clone_from(chosen);
+        }
+    }
+
+    /// Enregistre le nom donné par l'utilisateur ; `None` rétablit celui de l'appareil.
+    pub(crate) fn set_name(&self, id: &DeviceId, name: Option<String>) -> Result<(), ApiError> {
+        self.store.set_device_name(id, name.as_deref())?;
+        let mut names = self.names.write().unwrap_or_else(|e| e.into_inner());
+        match name {
+            Some(name) => names.insert(id.clone(), name),
+            None => names.remove(id),
+        };
+        Ok(())
+    }
+
+    pub(crate) fn simulator(&self) -> Result<&SimBackend, ApiError> {
+        self.sim.as_deref().ok_or(ApiError::NotFound(
+            "disponible uniquement avec le backend simulé",
+        ))
     }
 
     pub(crate) fn notify(&self, topic: Topic) {
@@ -284,6 +297,8 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(events))
         .route("/sim/devices/{id}/availability", put(sim_availability))
         .merge(catalog::routes())
+        .merge(accessories::routes())
+        .merge(presence::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -372,6 +387,24 @@ impl From<AlarmError> for ApiError {
     fn from(e: AlarmError) -> Self {
         Self::Invalid {
             code: "invalid_alarm",
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<BindingError> for ApiError {
+    fn from(e: BindingError) -> Self {
+        Self::Invalid {
+            code: "invalid_action",
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<PresenceError> for ApiError {
+    fn from(e: PresenceError) -> Self {
+        Self::Invalid {
+            code: "invalid_presence",
             message: e.to_string(),
         }
     }
@@ -554,9 +587,9 @@ async fn inspect_device(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RenameRequest {
+pub(crate) struct RenameRequest {
     /// Nouveau nom ; `null` rétablit le nom d'origine.
-    name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 async fn rename_device(
@@ -568,14 +601,7 @@ async fn rename_device(
     let id = DeviceId::new(id);
     let snapshot = app.backend.device(&id).await?;
     let name = request.name.as_deref().map(normalize_name).transpose()?;
-    app.store.set_device_name(&id, name.as_deref())?;
-    {
-        let mut names = app.names.write().unwrap_or_else(|e| e.into_inner());
-        match name {
-            Some(name) => names.insert(id, name),
-            None => names.remove(&id),
-        };
-    }
+    app.set_name(&id, name)?;
     app.notify(Topic::Devices);
     Ok(Json(app.named(snapshot)))
 }
@@ -643,7 +669,7 @@ async fn get_command(
     ))
 }
 
-/// Flux d'événements : état des appareils, exécutions en cours et changements du catalogue.
+/// Flux d'événements : état des appareils, appuis et mesures, exécutions en cours et changements du catalogue.
 async fn events(
     State(app): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -661,6 +687,22 @@ async fn events(
             // Des événements ont été perdus : le client doit recharger la liste.
             Err(BroadcastStreamRecvError::Lagged(_)) => resync(),
         });
+    let named = app.clone();
+    let accessories = BroadcastStream::new(app.backend.subscribe_accessories()).filter_map(
+        move |item| match item {
+            Ok(AccessoryEvent::Changed { accessory }) => Event::default()
+                .event("accessory")
+                .json_data(json!({ "accessory": named.named_accessory(accessory) }))
+                .ok()
+                .map(Ok),
+            Ok(AccessoryEvent::Pressed { id, button, press }) => Event::default()
+                .event("press")
+                .json_data(json!({ "id": id, "button": button, "press": press }))
+                .ok()
+                .map(Ok),
+            Err(BroadcastStreamRecvError::Lagged(_)) => resync(),
+        },
+    );
     let notices =
         BroadcastStream::new(app.notices.subscribe()).filter_map(move |item| match item {
             Ok(topic) => Event::default()
@@ -678,7 +720,7 @@ async fn events(
             .ok()
             .map(Ok)
     });
-    Sse::new(devices.merge(notices).merge(runs)).keep_alive(KeepAlive::default())
+    Sse::new(devices.merge(accessories).merge(notices).merge(runs)).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]
@@ -692,11 +734,7 @@ async fn sim_availability(
     Path(id): Path<String>,
     body: Result<Json<AvailabilityRequest>, JsonRejection>,
 ) -> Result<Json<DeviceSnapshot>, ApiError> {
-    let Some(sim) = &app.sim else {
-        return Err(ApiError::NotFound(
-            "disponible uniquement avec le backend simulé",
-        ));
-    };
+    let sim = app.simulator()?;
     let Json(request) = body?;
     Ok(Json(app.named(sim.set_availability(
         &DeviceId::new(id),

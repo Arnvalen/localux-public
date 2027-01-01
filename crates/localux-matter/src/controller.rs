@@ -5,7 +5,8 @@
 //! Répertoire (`LOCALUX_MATTER_DIR`, par défaut `<data_dir>/matter`) :
 //! - `controller.bin` : fabric et appareils appairés (secret, droits 0600) ;
 //! - `paa/`, `cd/` : certificats racines publics de l'attestation (utiles pour l'appairage) ;
-//! - `devices.json` : descriptions relevées sur les appareils, pour démarrer sans attendre le réseau.
+//! - `devices.json` : descriptions relevées sur les lampes, pour démarrer sans attendre le réseau ;
+//! - `accessories.json` : de même pour les boutons et capteurs (`crate::accessory`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use localux_domain::{
-    Availability, Capabilities, ColorMode, ColorXy, DeviceDescriptor, DeviceEvent, DeviceId,
-    DeviceSnapshot, LightCommand, LightKind, LightState,
+    AccessoryEvent, AccessorySnapshot, Availability, Capabilities, ColorMode, ColorXy,
+    DeviceDescriptor, DeviceEvent, DeviceId, DeviceSnapshot, LightCommand, LightKind, LightState,
 };
 use matter_codec::Tag;
 use matter_controller::{
@@ -25,18 +26,19 @@ use matter_controller::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::accessory::{self, Accessories};
 use crate::convert::{
-    kelvin_range, kelvin_to_mireds, level_to_pct, light_kind, matter_to_xy, mireds_to_kelvin,
-    ms_to_tenths, pct_to_level, xy_to_matter,
+    is_button, is_sensor, kelvin_range, kelvin_to_mireds, level_to_pct, light_kind, matter_to_xy,
+    mireds_to_kelvin, ms_to_tenths, pct_to_level, xy_to_matter,
 };
 use crate::redact::redacted;
 use crate::{BackendError, MatterBackend};
 
 /// Endpoint de la lampe (vérifié sur les KAJPLATS E14 et E27).
 const EP: u16 = 1;
-const DESCRIPTOR: u32 = 0x001D;
-const BASIC: u32 = 0x0028;
-const PRODUCT_NAME: u32 = 0x0003;
+pub(crate) const DESCRIPTOR: u32 = 0x001D;
+pub(crate) const BASIC: u32 = 0x0028;
+pub(crate) const PRODUCT_NAME: u32 = 0x0003;
 const ON_OFF: u32 = 0x0006;
 const START_UP_ON_OFF: u32 = 0x4003;
 const LEVEL: u32 = 0x0008;
@@ -162,6 +164,7 @@ struct Shared {
     devices: RwLock<BTreeMap<DeviceId, Entry>>,
     events: broadcast::Sender<DeviceEvent>,
     cache_path: PathBuf,
+    accessories: Accessories,
 }
 
 #[derive(Clone)]
@@ -202,9 +205,18 @@ impl MatterRustBackend {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
 
+        let accessories = Accessories::load(dir.join("accessories.json"), |node_id| {
+            nodes
+                .iter()
+                .any(|n| n.node_id == node_id)
+                .then(|| device_id(node_id))
+        });
         let mut devices = BTreeMap::new();
         for info in &nodes {
             let id = device_id(info.node_id);
+            if accessories.contains(&id) {
+                continue;
+            }
             let descriptor = cached
                 .iter()
                 .find(|c| c.node_id == info.node_id)
@@ -235,6 +247,7 @@ impl MatterRustBackend {
             devices: RwLock::new(devices),
             events,
             cache_path,
+            accessories,
         });
         for info in nodes {
             let node = controller.node(info.node_id);
@@ -245,7 +258,11 @@ impl MatterRustBackend {
                 startup,
             ));
         }
-        tracing::info!(appareils = shared.read().len(), "contrôleur Matter prêt");
+        tracing::info!(
+            lampes = shared.read().len(),
+            accessoires = shared.accessories.len(),
+            "contrôleur Matter prêt"
+        );
         Ok(Self { controller, shared })
     }
 }
@@ -289,6 +306,17 @@ impl Shared {
             }
             e.descriptor = descriptor;
         });
+        self.write_cache();
+    }
+
+    /// Un nœud jamais décrit est d'abord pris pour une lampe : celui-ci n'en est pas une.
+    fn becomes_accessory(&self, id: &DeviceId, description: accessory::Description) {
+        self.write().remove(id);
+        self.write_cache();
+        self.accessories.add(id.clone(), description);
+    }
+
+    fn write_cache(&self) {
         let cache: Vec<CachedDevice> = self
             .read()
             .values()
@@ -362,14 +390,51 @@ fn state_paths() -> [ReadPath; 6] {
 /// Suit un appareil tant que le service tourne : description, réglage au retour du courant,
 /// abonnement à son état (la bibliothèque se réabonne seule après une perte de session).
 async fn follow(node: Node, id: DeviceId, shared: Arc<Shared>, startup: StartUpPolicy) {
+    if !shared.accessories.contains(&id) {
+        follow_lamp(&node, &id, &shared, startup).await;
+    }
+    accessory::follow(node, id, &shared.accessories).await;
+}
+
+/// Ce qui reste à faire une fois sur une lampe après le démarrage du service.
+struct SetUp {
+    startup: StartUpPolicy,
+    described: bool,
+    startup_done: bool,
+}
+
+impl SetUp {
+    /// Fait ce qui peut l'être ; `false` si le nœud n'est pas une lampe. Rien n'y est écrit avant de
+    /// le savoir : un capteur peut avoir un cluster On/Off, qui commande son écran.
+    async fn advance(&mut self, node: &Node, id: &DeviceId, shared: &Shared) -> bool {
+        if !self.described {
+            match describe_into(node, id, shared).await {
+                Described::Lamp => self.described = true,
+                Described::NotYet => return true,
+                Described::Accessory => return false,
+            }
+        }
+        if !self.startup_done {
+            self.startup_done = write_startup(node, id, self.startup).await;
+        }
+        true
+    }
+}
+
+/// Suit une lampe ; ne rend la main que si le nœud se révèle être un accessoire.
+async fn follow_lamp(node: &Node, id: &DeviceId, shared: &Shared, startup: StartUpPolicy) {
     let paths = state_paths();
-    let mut described = false;
-    let mut startup_done = startup == StartUpPolicy::Keep;
+    let mut set_up = SetUp {
+        startup,
+        described: false,
+        startup_done: startup == StartUpPolicy::Keep,
+    };
     let mut delay = Duration::from_secs(2);
     loop {
         // Tentatives avant l'abonnement, puis à chaque (ré)abonnement tant que ce n'est pas fait.
-        described = described || describe_into(&node, &id, &shared).await;
-        startup_done = startup_done || write_startup(&node, &id, startup).await;
+        if !set_up.advance(node, id, shared).await {
+            return;
+        }
         match node.subscribe(&paths, &[], 0, 60).await {
             Ok(mut subscription) => {
                 delay = Duration::from_secs(2);
@@ -377,33 +442,36 @@ async fn follow(node: Node, id: DeviceId, shared: Arc<Shared>, startup: StartUpP
                     // `next` peut être abandonné sans perdre d'évènement (simples files).
                     let event = tokio::select! {
                         event = subscription.next() => event,
-                        () = tokio::time::sleep(DESCRIBE_RETRY), if !described => {
-                            described = describe_into(&node, &id, &shared).await;
+                        () = tokio::time::sleep(DESCRIBE_RETRY), if !set_up.described => {
+                            if !set_up.advance(node, id, shared).await {
+                                return;
+                            }
                             continue;
                         }
                     };
                     let Some(event) = event else { break };
                     match event {
                         SubscriptionEvent::Report(report) => {
-                            shared.apply_report(&id, &report.path, &report.value);
+                            shared.apply_report(id, &report.path, &report.value);
                         }
                         SubscriptionEvent::Established { .. } => {
-                            shared.set_availability(&id, Availability::Connected);
-                            described = described || describe_into(&node, &id, &shared).await;
-                            startup_done = startup_done || write_startup(&node, &id, startup).await;
+                            shared.set_availability(id, Availability::Connected);
+                            if !set_up.advance(node, id, shared).await {
+                                return;
+                            }
                         }
                         SubscriptionEvent::Resubscribing { cause } => {
                             tracing::info!(%id, cause = %cause, "réabonnement");
-                            shared.set_availability(&id, Availability::Disconnected);
+                            shared.set_availability(id, Availability::Disconnected);
                         }
                         _ => {}
                     }
                 }
-                shared.set_availability(&id, Availability::Disconnected);
+                shared.set_availability(id, Availability::Disconnected);
             }
             Err(e) => {
                 tracing::warn!(%id, error = %redacted(&e), "abonnement impossible");
-                shared.set_availability(&id, Availability::Disconnected);
+                shared.set_availability(id, Availability::Disconnected);
             }
         }
         tokio::time::sleep(delay).await;
@@ -411,17 +479,27 @@ async fn follow(node: Node, id: DeviceId, shared: Arc<Shared>, startup: StartUpP
     }
 }
 
-/// Relève la description de l'appareil ; `true` si elle a abouti.
-async fn describe_into(node: &Node, id: &DeviceId, shared: &Shared) -> bool {
+enum Described {
+    Lamp,
+    Accessory,
+    NotYet,
+}
+
+/// Relève la description de l'appareil et la range parmi les lampes ou les accessoires.
+async fn describe_into(node: &Node, id: &DeviceId, shared: &Shared) -> Described {
     match describe(node, id).await {
-        Ok(descriptor) => {
+        Ok(Description::Accessory(description)) => {
+            shared.becomes_accessory(id, description);
+            Described::Accessory
+        }
+        Ok(Description::Lamp(descriptor)) => {
             tracing::info!(%id, nom = %descriptor.name, famille = ?descriptor.kind, "appareil décrit");
             shared.set_descriptor(id, descriptor);
-            true
+            Described::Lamp
         }
         Err(e) => {
             tracing::warn!(%id, error = %redacted(&e), "description impossible pour l'instant");
-            false
+            Described::NotYet
         }
     }
 }
@@ -452,11 +530,13 @@ async fn write_startup(node: &Node, id: &DeviceId, startup: StartUpPolicy) -> bo
     }
 }
 
+enum Description {
+    Lamp(DeviceDescriptor),
+    Accessory(accessory::Description),
+}
+
 /// Lit la famille déclarée (types d'appareil), le nom du produit et les capacités de couleur.
-async fn describe(
-    node: &Node,
-    id: &DeviceId,
-) -> Result<DeviceDescriptor, matter_controller::Error> {
+async fn describe(node: &Node, id: &DeviceId) -> Result<Description, matter_controller::Error> {
     let main = node
         .read(&[
             ReadPath::concrete(EP, DESCRIPTOR, 0),
@@ -472,7 +552,13 @@ async fn describe(
     let device_types = find(&main, DESCRIPTOR, 0)
         .map(|v| device_types(&v))
         .unwrap_or_default();
-    let kind = light_kind(&device_types).unwrap_or(LightKind::OnOff);
+    let kind = light_kind(&device_types);
+    if (kind.is_none() || is_button(&device_types) || is_sensor(&device_types))
+        && let Some(description) = accessory::describe(node, id).await?
+    {
+        return Ok(Description::Accessory(description));
+    }
+    let kind = kind.unwrap_or(LightKind::OnOff);
     let name = match find(&main, BASIC, PRODUCT_NAME) {
         Some(Value::Utf8(name)) if !name.trim().is_empty() => name.trim().to_string(),
         _ => id.to_string(),
@@ -501,17 +587,17 @@ async fn describe(
             );
         }
     }
-    Ok(DeviceDescriptor {
+    Ok(Description::Lamp(DeviceDescriptor {
         id: id.clone(),
         name,
         kind,
         color_temperature_range_k: range,
         exposes_xy,
-    })
+    }))
 }
 
 /// `DeviceTypeList` : liste de structures dont le champ 0 est le type d'appareil.
-fn device_types(value: &Value) -> Vec<u32> {
+pub(crate) fn device_types(value: &Value) -> Vec<u32> {
     let items: Vec<&Value> = match value {
         Value::Array(items) => items.iter().collect(),
         Value::List(items) => items.iter().map(|(_, v)| v).collect(),
@@ -803,5 +889,13 @@ impl MatterBackend for MatterRustBackend {
 
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.shared.events.subscribe()
+    }
+
+    async fn accessories(&self) -> Result<Vec<AccessorySnapshot>, BackendError> {
+        Ok(self.shared.accessories.snapshots())
+    }
+
+    fn subscribe_accessories(&self) -> broadcast::Receiver<AccessoryEvent> {
+        self.shared.accessories.subscribe()
     }
 }

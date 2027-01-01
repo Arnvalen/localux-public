@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use localux_domain::{
-    Availability, Capabilities, ColorMode, ColorXy, DeviceDescriptor, DeviceEvent, DeviceId,
-    DeviceSnapshot, LightCommand, LightKind, LightState,
+    AccessoryEvent, AccessorySnapshot, Availability, Capabilities, ColorMode, ColorXy,
+    DeviceDescriptor, DeviceEvent, DeviceId, DeviceSnapshot, LightCommand, LightKind, LightState,
+    Press, Readings,
 };
 use tokio::sync::broadcast;
 
@@ -16,6 +17,8 @@ use crate::{BackendError, MatterBackend};
 pub struct SimBackend {
     devices: Mutex<BTreeMap<DeviceId, SimDevice>>,
     events: broadcast::Sender<DeviceEvent>,
+    accessories: Mutex<BTreeMap<DeviceId, AccessorySnapshot>>,
+    accessory_events: broadcast::Sender<AccessoryEvent>,
 }
 
 struct SimDevice {
@@ -59,7 +62,14 @@ impl SimBackend {
         Self {
             devices: Mutex::new(devices),
             events,
+            accessories: Mutex::new(BTreeMap::new()),
+            accessory_events: broadcast::channel(64).0,
         }
+    }
+
+    fn with_accessories(self, accessories: Vec<AccessorySnapshot>) -> Self {
+        *self.lock_accessories() = accessories.into_iter().map(|a| (a.id.clone(), a)).collect();
+        self
     }
 
     /// Deux ampoules simulées sur le modèle des KAJPLATS E14 (couleur) et E27 (blanc).
@@ -67,6 +77,9 @@ impl SimBackend {
     /// Les plages de température de blanc sont des valeurs **de simulation**, à relever
     /// sur les appareils réels. L'E27 expose des attributs XY tout en restant blanche,
     /// comme les ampoules IKEA à spectre blanc signalées par la communauté.
+    ///
+    /// S'y ajoutent une télécommande à deux boutons et un capteur d'air, sur le modèle des IKEA
+    /// BILRESA et ALPSTUGA ; leurs mesures sont inventées.
     pub fn kajplats_pair() -> Self {
         Self::new(vec![
             DeviceDescriptor {
@@ -84,6 +97,84 @@ impl SimBackend {
                 exposes_xy: true,
             },
         ])
+        .with_accessories(vec![
+            AccessorySnapshot {
+                id: DeviceId::new("sim-bilresa"),
+                name: "Télécommande (simulée)".into(),
+                availability: Availability::Connected,
+                buttons: 2,
+                sensor: false,
+                battery_pct: Some(90),
+                readings: Readings::default(),
+            },
+            AccessorySnapshot {
+                id: DeviceId::new("sim-alpstuga"),
+                name: "Capteur d'air (simulé)".into(),
+                availability: Availability::Connected,
+                buttons: 0,
+                sensor: true,
+                battery_pct: None,
+                readings: Readings {
+                    co2_ppm: Some(850.0),
+                    pm25_ugm3: Some(4.0),
+                    temperature_c: Some(21.5),
+                    humidity_pct: Some(45.0),
+                },
+            },
+        ])
+    }
+
+    /// Simule un appui, comme si l'on venait d'appuyer sur la télécommande.
+    pub fn press(&self, id: &DeviceId, button: u8, press: Press) -> Result<(), BackendError> {
+        let buttons = self
+            .lock_accessories()
+            .get(id)
+            .ok_or_else(|| BackendError::UnknownDevice(id.clone()))?
+            .buttons;
+        if !(1..=buttons).contains(&button) {
+            return Err(BackendError::Rejected(format!("bouton {button}")));
+        }
+        let _ = self.accessory_events.send(AccessoryEvent::Pressed {
+            id: id.clone(),
+            button,
+            press,
+        });
+        Ok(())
+    }
+
+    pub fn set_readings(
+        &self,
+        id: &DeviceId,
+        readings: Readings,
+    ) -> Result<AccessorySnapshot, BackendError> {
+        self.change_accessory(id, |a| a.readings = readings)
+    }
+
+    pub fn set_accessory_availability(
+        &self,
+        id: &DeviceId,
+        availability: Availability,
+    ) -> Result<AccessorySnapshot, BackendError> {
+        self.change_accessory(id, |a| a.availability = availability)
+    }
+
+    fn change_accessory(
+        &self,
+        id: &DeviceId,
+        change: impl FnOnce(&mut AccessorySnapshot),
+    ) -> Result<AccessorySnapshot, BackendError> {
+        let accessory = {
+            let mut accessories = self.lock_accessories();
+            let accessory = accessories
+                .get_mut(id)
+                .ok_or_else(|| BackendError::UnknownDevice(id.clone()))?;
+            change(accessory);
+            accessory.clone()
+        };
+        let _ = self.accessory_events.send(AccessoryEvent::Changed {
+            accessory: accessory.clone(),
+        });
+        Ok(accessory)
     }
 
     /// Force la disponibilité d'un appareil (scénarios de coupure et de reconnexion).
@@ -138,6 +229,10 @@ impl SimBackend {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<DeviceId, SimDevice>> {
         // Section critique courte et sans panique : un verrou empoisonné reste utilisable.
         self.devices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_accessories(&self) -> std::sync::MutexGuard<'_, BTreeMap<DeviceId, AccessorySnapshot>> {
+        self.accessories.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn publish(&self, snapshot: &DeviceSnapshot) {
@@ -223,6 +318,14 @@ impl MatterBackend for SimBackend {
 
     fn subscribe(&self) -> broadcast::Receiver<DeviceEvent> {
         self.events.subscribe()
+    }
+
+    async fn accessories(&self) -> Result<Vec<AccessorySnapshot>, BackendError> {
+        Ok(self.lock_accessories().values().cloned().collect())
+    }
+
+    fn subscribe_accessories(&self) -> broadcast::Receiver<AccessoryEvent> {
+        self.accessory_events.subscribe()
     }
 }
 
@@ -367,6 +470,34 @@ mod tests {
         let sim = SimBackend::kajplats_pair();
         let err = sim.device(&id("nope")).await.unwrap_err();
         assert!(matches!(err, BackendError::UnknownDevice(_)));
+    }
+
+    #[tokio::test]
+    async fn presses_and_readings_are_broadcast() {
+        let sim = SimBackend::kajplats_pair();
+        assert_eq!(sim.accessories().await.unwrap().len(), 2);
+        let mut rx = sim.subscribe_accessories();
+        let remote = id("sim-bilresa");
+        sim.press(&remote, 2, Press::Long).unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            AccessoryEvent::Pressed {
+                id: remote.clone(),
+                button: 2,
+                press: Press::Long
+            }
+        );
+        assert!(sim.press(&remote, 3, Press::Short).is_err(), "deux boutons");
+        assert!(sim.press(&id("sim-alpstuga"), 1, Press::Short).is_err());
+        let readings = Readings {
+            co2_ppm: Some(1500.0),
+            ..Readings::default()
+        };
+        sim.set_readings(&id("sim-alpstuga"), readings).unwrap();
+        let AccessoryEvent::Changed { accessory } = rx.recv().await.unwrap() else {
+            panic!("mesure attendue");
+        };
+        assert_eq!(accessory.readings, readings);
     }
 
     #[tokio::test]

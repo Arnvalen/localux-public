@@ -1,5 +1,5 @@
 //! Ordonnanceur des réveils et des couvre-feux : une tâche qui dort jusqu'à la prochaine échéance
-//! (début d'un lever de soleil ou heure d'un couvre-feu).
+//! (début d'un lever de soleil ou heure d'un couvre-feu). Le moteur gère le délai d'extinction.
 //!
 //! Le sommeil est plafonné à une minute et l'heure murale relue à chaque réveil : un réglage
 //! de l'horloge (synchronisation NTP après le démarrage d'un Pi sans horloge matérielle) est
@@ -31,11 +31,11 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use localux_domain::{AlarmDefinition, Capabilities, DeviceId, SceneDefinition};
 use localux_matter::MatterBackend;
-use localux_store::{Store, StoredAlarm, StoredCurfew};
+use localux_store::{Store, StoredAlarm, StoredCurfew, StoredRun};
 use tokio::sync::{Notify, broadcast};
 
 use crate::clock::Clock;
-use crate::engine::{Engine, RunSource, StartRun};
+use crate::engine::{AlarmAutoOff, Engine, RunSource, StartRun};
 use crate::notice::Topic;
 
 /// Plafond du sommeil entre deux vérifications.
@@ -68,13 +68,20 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn spawn(self) {
-        tokio::spawn(self.run());
+    pub fn spawn(self, saved_alarms: Vec<StoredRun>) {
+        tokio::spawn(self.run(saved_alarms));
     }
 
-    async fn run(self) {
+    async fn run(self, mut saved_alarms: Vec<StoredRun>) {
         let mut warned_unsynced = false;
         loop {
+            if self.clock.synchronized() {
+                for stored in std::mem::take(&mut saved_alarms) {
+                    if !self.resume_alarm(&stored).await {
+                        saved_alarms.push(stored);
+                    }
+                }
+            }
             let now = self.clock.now();
             let mut next = None::<Timestamp>;
             match self.store.alarms() {
@@ -91,7 +98,7 @@ impl Scheduler {
                             continue;
                         }
                         let start_ms = occurrence.start.as_millisecond();
-                        if alarm.last_fired_ms == Some(start_ms) {
+                        if alarm.last_fired_ms.is_some_and(|done| done >= start_ms) {
                             continue;
                         }
                         if !self.clock.synchronized() {
@@ -105,7 +112,7 @@ impl Scheduler {
                             continue;
                         }
                         warned_unsynced = false;
-                        self.fire(alarm, start_ms, occurrence.end, now).await;
+                        self.fire(alarm, start_ms, occurrence.end).await;
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "lecture des réveils impossible"),
@@ -139,8 +146,9 @@ impl Scheduler {
                 }
                 Err(e) => tracing::warn!(error = %e, "lecture des couvre-feux impossible"),
             }
+            let now = self.clock.now();
             let wait = next
-                .map(|n| n.duration_since(now).unsigned_abs())
+                .map(|n| n.max(now).duration_since(now).unsigned_abs())
                 .unwrap_or(MAX_SLEEP)
                 .min(MAX_SLEEP);
             tokio::select! {
@@ -150,15 +158,24 @@ impl Scheduler {
         }
     }
 
-    async fn fire(&self, alarm: &StoredAlarm, start_ms: i64, end: Timestamp, now: Timestamp) {
-        let duration_ms = u32::try_from(end.as_millisecond() - start_ms).unwrap_or(u32::MAX);
-        let elapsed_ms = u64::try_from(now.as_millisecond() - start_ms).unwrap_or(0);
+    async fn fire(&self, alarm: &StoredAlarm, start_ms: i64, end: Timestamp) {
+        let sunrise_end_ms = end.as_millisecond();
+        let duration_ms = u32::try_from(sunrise_end_ms - start_ms).unwrap_or(u32::MAX);
         let scene = sunrise(self.backend.as_ref(), &alarm.definition, duration_ms).await;
+        let now = self.clock.now();
+        if now >= end || !self.clock.synchronized() {
+            return;
+        }
+        let elapsed_ms = u64::try_from(now.as_millisecond() - start_ms).unwrap_or(0);
         let run = StartRun {
             name: alarm.definition.name.clone(),
             source: RunSource::Alarm {
                 alarm_id: alarm.id,
                 start_ms,
+                auto_off: alarm.definition.auto_off_min.map(|min| AlarmAutoOff {
+                    sunrise_end_ms,
+                    at_ms: sunrise_end_ms + i64::from(min) * 60_000,
+                }),
             },
             plan: scene.plan(),
             origin_ms: start_ms,
@@ -166,25 +183,77 @@ impl Scheduler {
             stored_id: None,
         };
         let started = self.engine.start(run).await;
-        tracing::info!(
-            alarm = alarm.id,
-            late_ms = elapsed_ms,
-            started = started.is_some(),
-            "réveil déclenché"
-        );
-        if let Err(e) = self.store.mark_alarm_fired(alarm.id, start_ms) {
+        if started.is_none() {
+            return;
+        }
+        tracing::info!(alarm = alarm.id, late_ms = elapsed_ms, "réveil déclenché");
+        if let Err(e) = self.store.mark_alarm_fired(alarm, start_ms) {
             tracing::warn!(error = %e, "occurrence du réveil non mémorisée");
         }
-        if alarm.definition.days.is_empty() {
-            let definition = AlarmDefinition {
-                enabled: false,
-                ..alarm.definition.clone()
-            };
-            if let Err(e) = self.store.update_alarm(alarm.id, &definition, None) {
-                tracing::warn!(error = %e, "désactivation du réveil unique impossible");
-            }
-        }
         let _ = self.notices.send(Topic::Alarms);
+    }
+
+    async fn resume_alarm(&self, stored: &StoredRun) -> bool {
+        let Ok(
+            source @ RunSource::Alarm {
+                alarm_id, auto_off, ..
+            },
+        ) = serde_json::from_str(&stored.source)
+        else {
+            return true;
+        };
+        let alarm = match self.store.alarm(alarm_id) {
+            Ok(Some(alarm)) => alarm,
+            Ok(None) => {
+                self.engine.discard_deferred(stored.id).await;
+                return true;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, alarm = alarm_id, "réveil à reprendre illisible");
+                return false;
+            }
+        };
+        let end_ms = auto_off.map_or_else(
+            || stored.origin_ms + i64::from(alarm.definition.duration_min) * 60_000,
+            |timing| timing.sunrise_end_ms,
+        );
+        let duration_ms = u32::try_from(end_ms - stored.origin_ms).unwrap_or(0);
+        let now_ms = self.clock.now().as_millisecond();
+        if now_ms < stored.origin_ms {
+            self.engine.discard_deferred(stored.id).await;
+            return true;
+        }
+        let scene = if now_ms < end_ms {
+            sunrise(self.backend.as_ref(), &alarm.definition, duration_ms).await
+        } else {
+            // Les lampes déjà enregistrées suffisent pour reprendre l'extinction.
+            alarm.definition.sunrise(duration_ms, |_| None)
+        };
+        let now_ms = self.clock.now().as_millisecond();
+        if !self.clock.synchronized() {
+            return false;
+        }
+        let elapsed_ms = u64::try_from(now_ms.saturating_sub(stored.origin_ms)).unwrap_or(0);
+        let resumed = self
+            .engine
+            .start(StartRun {
+                name: alarm.definition.name.clone(),
+                source,
+                plan: scene.plan(),
+                origin_ms: stored.origin_ms,
+                elapsed_ms,
+                stored_id: Some(stored.id),
+            })
+            .await;
+        if resumed.is_some()
+            && alarm
+                .last_fired_ms
+                .is_none_or(|done| done < stored.origin_ms)
+            && let Err(e) = self.store.mark_alarm_fired(&alarm, stored.origin_ms)
+        {
+            tracing::warn!(error = %e, "occurrence du réveil repris non mémorisée");
+        }
+        true
     }
 
     /// Éteint les lampes des pièces du couvre-feu. Pièces illisibles : rien n'est mémorisé, nouvel
@@ -203,7 +272,7 @@ impl Scheduler {
             .flat_map(|room| room.devices)
             .collect();
         let lamps = devices.len();
-        self.engine.switch_off(devices).await;
+        self.engine.switch_off(devices, due_ms).await;
         tracing::info!(
             curfew = curfew.id,
             lamps,

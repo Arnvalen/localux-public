@@ -83,7 +83,8 @@ async fn update_room(
     Ok(Json(room))
 }
 
-/// Supprime la pièce et ses scènes (arrêtées si elles tournent), et la retire des couvre-feux.
+/// Supprime la pièce et ses scènes (arrêtées si elles tournent), et la retire des couvre-feux, de
+/// l'extinction au départ et des boutons.
 async fn delete_room(
     State(app): State<AppState>,
     Path(id): Path<RoomId>,
@@ -104,22 +105,24 @@ async fn delete_room(
     app.notify(Topic::Rooms);
     app.notify(Topic::Scenes);
     app.notify(Topic::Curfews);
+    app.notify(Topic::Presence);
+    app.notify(Topic::Accessories);
     Ok(no_content())
 }
 
 #[derive(Serialize)]
-struct DeviceFailure {
-    device: DeviceId,
-    error: &'static str,
+pub(crate) struct DeviceFailure {
+    pub(crate) device: DeviceId,
+    pub(crate) error: &'static str,
     message: String,
 }
 
 #[derive(Serialize)]
-struct RoomStateResult {
+pub(crate) struct RoomStateResult {
     updated: Vec<DeviceSnapshot>,
     /// Appareils sans aucune des capacités demandées (une ampoule blanche pour une couleur…).
     skipped: Vec<DeviceId>,
-    errors: Vec<DeviceFailure>,
+    pub(crate) errors: Vec<DeviceFailure>,
 }
 
 /// Commande de groupe : chaque appareil reçoit la part de la demande qu'il sait exécuter.
@@ -135,16 +138,27 @@ async fn set_room_state(
         .room(id)?
         .ok_or(ApiError::NotFound("pièce inconnue"))?;
     let key = crate::app::command_key(&headers)?;
+    Ok(Json(
+        apply_to_devices(&app, room.devices, &request, key.as_deref()).await,
+    ))
+}
+
+pub(crate) async fn apply_to_devices(
+    app: &AppState,
+    devices: Vec<DeviceId>,
+    request: &StateRequest,
+    key: Option<&str>,
+) -> RoomStateResult {
     let mut result = RoomStateResult {
         updated: Vec::new(),
         skipped: Vec::new(),
         errors: Vec::new(),
     };
     let mut jobs = Vec::new();
-    for device in room.devices {
+    for device in devices {
         let app = app.clone();
         let request = request.clone();
-        let key = key.clone();
+        let key = key.map(String::from);
         let target = device.clone();
         let job = tokio::spawn(async move {
             match app.backend.device(&target).await {
@@ -177,7 +191,7 @@ async fn set_room_state(
             }
         }
     }
-    Ok(Json(result))
+    result
 }
 
 // ------------------------------------------------------------------ scènes
@@ -271,6 +285,7 @@ async fn delete_scene(
     }
     app.engine.stop_matching(is_scene(id)).await;
     app.notify(Topic::Scenes);
+    app.notify(Topic::Accessories);
     Ok(no_content())
 }
 
@@ -296,18 +311,22 @@ async fn start_now(
     Ok(Json(info))
 }
 
-/// Active une scène enregistrée, revalidée contre les appareils présents.
 async fn activate_scene(
     State(app): State<AppState>,
     Path(id): Path<SceneId>,
 ) -> Result<Json<RunInfo>, ApiError> {
+    activate(&app, id).await
+}
+
+/// Active une scène enregistrée, revalidée contre les appareils présents.
+pub(crate) async fn activate(app: &AppState, id: SceneId) -> Result<Json<RunInfo>, ApiError> {
     let scene = app
         .store
         .scene(id)?
         .ok_or(ApiError::NotFound("scène inconnue"))?;
-    let definition = validated_scene(&app, scene.definition).await?;
+    let definition = validated_scene(app, scene.definition).await?;
     start_now(
-        &app,
+        app,
         definition.name.clone(),
         RunSource::Scene { scene_id: id },
         &definition,

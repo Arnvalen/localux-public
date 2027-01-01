@@ -503,6 +503,163 @@ async fn a_one_time_alarm_disables_itself() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn auto_off_keeps_full_light_then_only_switches_off_owned_lamps() {
+    let (app, _, store) = app_at("2026-11-09T06:09").await;
+    let mut alarm = weekday_alarm("06:30");
+    alarm["days"] = json!([]);
+    alarm["auto_off_min"] = json!(2);
+    let (status, saved) = send(&app, Method::POST, "/api/alarms", alarm).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(saved["auto_off_min"], 2);
+    wait(21 * 60 + 1).await;
+    assert_eq!(state(&app, "sim-e14").await["brightness_pct"], 100);
+    assert_eq!(get(&app, "/api/alarms").await[0]["enabled"], false);
+    assert_eq!(
+        get(&app, "/api/runs").await[0]["ends_ms"],
+        local("2026-11-09T06:32").as_millisecond()
+    );
+    let (status, _) = send(
+        &app,
+        Method::PUT,
+        "/api/devices/sim-e27/state",
+        json!({"on": true, "brightness_pct": 42}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait(118).await;
+    assert_eq!(state(&app, "sim-e14").await["on"], true);
+    wait(2).await;
+    assert_eq!(state(&app, "sim-e14").await["on"], false);
+    assert_eq!(state(&app, "sim-e27").await["brightness_pct"], 42);
+    assert!(store.runs().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_off_retries_only_the_unreachable_lamp() {
+    let (app, sim, store) = app_at("2026-11-09T06:09").await;
+    let mut alarm = weekday_alarm("06:30");
+    alarm["auto_off_min"] = json!(1);
+    send(&app, Method::POST, "/api/alarms", alarm).await;
+    wait(21 * 60 + 1).await;
+    set_e27(&sim, localux_domain::Availability::Disconnected);
+    wait(60).await;
+    assert_eq!(state(&app, "sim-e14").await["on"], false);
+    assert_eq!(state(&app, "sim-e27").await["on"], true);
+    assert_eq!(
+        store.runs().unwrap()[0].devices,
+        [localux_domain::DeviceId::new("sim-e27")]
+    );
+    set_e27(&sim, localux_domain::Availability::Connected);
+    wait(15).await;
+    assert_eq!(state(&app, "sim-e27").await["on"], false);
+    assert!(store.runs().unwrap().is_empty());
+}
+
+fn saved_auto_off(store: &Store) {
+    let start = local("2026-11-09T06:10").as_millisecond();
+    let end = local("2026-11-09T06:30").as_millisecond();
+    let mut definition = weekday_alarm("06:30");
+    definition["days"] = json!([]);
+    definition["enabled"] = json!(false);
+    // La définition a été modifiée après le déclenchement. L'ancienne échéance est conservée.
+    definition["auto_off_min"] = json!(80);
+    let alarm = store
+        .create_alarm(&serde_json::from_value(definition).unwrap())
+        .unwrap();
+    store.mark_alarm_fired(&alarm, start).unwrap();
+    let source = json!({"kind":"alarm", "alarm_id":alarm.id, "start_ms":start,
+        "auto_off":{"sunrise_end_ms":end,"at_ms":end + 120_000}});
+    let lamps = [localux_domain::DeviceId::new("sim-e14")];
+    store
+        .insert_run(&source.to_string(), start, &lamps)
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_off_restores_its_deadline_without_switching_the_lamp_on() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    saved_auto_off(&store);
+    let clock = Arc::new(TestClock::new(local("2026-11-09T06:31")));
+    let (app, sim) = app_with(store.clone(), clock).await;
+    wait(1).await;
+    assert_eq!(
+        get(&app, "/api/runs").await[0]["ends_ms"],
+        local("2026-11-09T06:32").as_millisecond()
+    );
+    assert_eq!(state(&app, "sim-e14").await["on"], false);
+    // La lampe a gardé son état pendant le redémarrage du serveur.
+    sim.apply(
+        &localux_domain::DeviceId::new("sim-e14"),
+        localux_domain::LightCommand::SetOn(true),
+    )
+    .await
+    .unwrap();
+    wait(60).await;
+    assert_eq!(state(&app, "sim-e14").await["on"], false);
+    assert!(store.runs().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_auto_off_is_only_replayed_during_its_catch_up_window() {
+    for (time, remains_on) in [("06:52", false), ("07:03", true)] {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        saved_auto_off(&store);
+        let clock = Arc::new(TestClock::new(local(&format!("2026-11-09T{time}"))));
+        let (app, sim) = app_with(store.clone(), clock).await;
+        sim.apply(
+            &localux_domain::DeviceId::new("sim-e14"),
+            localux_domain::LightCommand::SetOn(true),
+        )
+        .await
+        .unwrap();
+        wait(1).await;
+        assert_eq!(state(&app, "sim-e14").await["on"], remains_on);
+        assert!(store.runs().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_alarm_waits_for_a_trusted_clock_and_respects_manual_control() {
+    use localux_server::clock::Clock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SyncClock(TestClock, AtomicBool);
+    impl Clock for SyncClock {
+        fn now(&self) -> jiff::Timestamp {
+            self.0.now()
+        }
+        fn synchronized(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
+        }
+    }
+
+    for manual_control in [false, true] {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        saved_auto_off(&store);
+        let clock = Arc::new(SyncClock(
+            TestClock::new(local("2026-11-09T06:15")),
+            AtomicBool::new(false),
+        ));
+        let (app, _) = app_with(store.clone(), clock.clone()).await;
+        wait(1).await;
+        assert_eq!(state(&app, "sim-e14").await["on"], false);
+        assert_eq!(store.runs().unwrap().len(), 1);
+        if manual_control {
+            switch_on(&app, "sim-e14").await;
+        }
+        clock.1.store(true, Ordering::Relaxed);
+        wait(60).await;
+        assert_eq!(
+            get(&app, "/api/runs").await.as_array().unwrap().len(),
+            usize::from(!manual_control)
+        );
+        assert_eq!(state(&app, "sim-e14").await["on"], true);
+        wait(17 * 60).await;
+        assert_eq!(state(&app, "sim-e14").await["on"], manual_control);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_alarm_without_a_synchronized_clock() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let clock = Arc::new(TestClock::unsynchronized(local("2026-11-09T06:00")));
@@ -790,6 +947,25 @@ async fn a_curfew_missed_during_a_restart_is_applied_within_half_an_hour() {
             applied,
             "redémarrage à {restart} : {done:?}"
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caught_up_curfew_does_not_take_lamps_from_a_later_alarm() {
+    for (curfew, remains_on) in [("06:00", true), ("06:12", false)] {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        {
+            let clock = Arc::new(TestClock::new(local("2026-11-09T05:30")));
+            let (app, _) = app_with(store.clone(), clock).await;
+            let salon = room(&app, "Salon", &["sim-e14"]).await;
+            add_curfew(&app, curfew, json!([salon])).await;
+            send(&app, Method::POST, "/api/alarms", weekday_alarm("06:30")).await;
+        }
+        let clock = Arc::new(TestClock::new(local("2026-11-09T06:15")));
+        let (app, _) = app_with(store, clock).await;
+        wait(1).await;
+        assert_eq!(state(&app, "sim-e14").await["on"], remains_on);
+        assert_eq!(state(&app, "sim-e27").await["on"], true);
     }
 }
 

@@ -69,6 +69,16 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../frontend/curfews.js"),
     ),
     (
+        "/presence.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../frontend/presence.js"),
+    ),
+    (
+        "/accessories.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../frontend/accessories.js"),
+    ),
+    (
         "/style.css",
         "text/css; charset=utf-8",
         include_bytes!("../../../frontend/style.css"),

@@ -16,7 +16,10 @@ use localux_domain::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+mod accessories;
 mod commands;
+mod presence;
+pub use accessories::Measurement;
 pub use commands::{CommandPhase, StoredCommand};
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +94,35 @@ const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY,
         definition TEXT NOT NULL,
         last_fired_ms INTEGER
+    );
+",
+    // 4 : actions des boutons et mesures des capteurs. Supprimer une pièce ou une scène
+    // supprime les actions qui la visent : un appui ne change jamais de sens tout seul.
+    r"
+    CREATE TABLE button_actions (
+        device_id TEXT NOT NULL,
+        button INTEGER NOT NULL,
+        press TEXT NOT NULL,
+        action TEXT NOT NULL,
+        room_id INTEGER REFERENCES rooms(id) ON DELETE CASCADE,
+        scene_id INTEGER REFERENCES scenes(id) ON DELETE CASCADE,
+        PRIMARY KEY (device_id, button, press)
+    );
+    CREATE TABLE measurements (
+        device_id TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        co2_ppm REAL,
+        pm25_ugm3 REAL,
+        temperature_c REAL,
+        humidity_pct REAL,
+        PRIMARY KEY (device_id, at_ms)
+    ) WITHOUT ROWID;
+",
+    // 5 : extinction au départ, un seul réglage.
+    r"
+    CREATE TABLE presence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        definition TEXT NOT NULL
     );
 ",
 ];
@@ -262,7 +294,7 @@ impl Store {
     }
 
     /// Supprime une pièce et ses scènes ; ses appareils restent connus, sans pièce. Elle est retirée
-    /// des couvre-feux ; un couvre-feu qui n'a plus de pièce est désactivé.
+    /// des couvre-feux et de l'extinction au départ, désactivés s'ils n'ont plus de pièce.
     pub fn delete_room(&self, id: RoomId) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -283,6 +315,7 @@ impl Store {
                 params![serde_json::to_string(&definition)?, curfew.id],
             )?;
         }
+        presence::forget_room(&tx, id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -452,10 +485,19 @@ impl Store {
             > 0)
     }
 
-    pub fn mark_alarm_fired(&self, id: AlarmId, start_ms: i64) -> Result<()> {
+    /// Mémorise l'occurrence et désactive un réveil unique sans écraser une édition concurrente.
+    pub fn mark_alarm_fired(&self, alarm: &StoredAlarm, start_ms: i64) -> Result<()> {
+        let before = serde_json::to_string(&alarm.definition)?;
+        let mut definition = alarm.definition.clone();
+        if definition.days.is_empty() {
+            definition.enabled = false;
+        }
+        let after = serde_json::to_string(&definition)?;
         self.lock().execute(
-            "UPDATE alarms SET last_fired_ms = ?1 WHERE id = ?2",
-            params![start_ms, id],
+            "UPDATE alarms SET last_fired_ms = MAX(COALESCE(last_fired_ms, ?1), ?1),
+                    definition = CASE WHEN definition = ?3 THEN ?4 ELSE definition END
+             WHERE id = ?2",
+            params![start_ms, alarm.id, before, after],
         )?;
         Ok(())
     }
@@ -659,6 +701,7 @@ mod tests {
             time: "06:45".into(),
             days: vec![1, 2, 3, 4, 5],
             duration_min: 30,
+            auto_off_min: None,
             devices: vec![id("e14")],
             start_brightness_pct: 1,
             end_brightness_pct: 100,
@@ -743,7 +786,7 @@ mod tests {
     fn alarms_remember_the_last_fired_occurrence() {
         let store = Store::open_in_memory().unwrap();
         let saved = store.create_alarm(&alarm()).unwrap();
-        store.mark_alarm_fired(saved.id, 1_700_000_000_000).unwrap();
+        store.mark_alarm_fired(&saved, 1_700_000_000_000).unwrap();
         let mut definition = alarm();
         definition.enabled = false;
         let updated = store
@@ -751,6 +794,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.last_fired_ms, Some(1_700_000_000_000));
+        assert!(!updated.definition.enabled);
+        store.mark_alarm_fired(&saved, 1_700_000_000_001).unwrap();
+        let updated = store.alarm(saved.id).unwrap().unwrap();
+        assert_eq!(updated.last_fired_ms, Some(1_700_000_000_001));
         assert!(!updated.definition.enabled);
         assert!(store.delete_alarm(saved.id).unwrap());
         assert!(store.alarms().unwrap().is_empty());
