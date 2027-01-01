@@ -17,7 +17,7 @@ use localux_store::Measurement;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::app::{ApiError, AppState, RenameRequest, no_content};
+use crate::app::{ApiError, AppState, CommandKeys, RenameRequest, no_content};
 use crate::catalog::{activate, apply_to_devices};
 use crate::notice::Topic;
 
@@ -268,7 +268,7 @@ async fn switch_on(app: &AppState, devices: Vec<DeviceId>) {
         on: Some(true),
         ..StateRequest::default()
     };
-    let result = apply_to_devices(app, devices, &request, None).await;
+    let result = apply_to_devices(app, devices, &request, &CommandKeys::default()).await;
     for failure in result.errors {
         tracing::warn!(id = %failure.device, error = failure.error, "lampe non allumée par le bouton");
     }

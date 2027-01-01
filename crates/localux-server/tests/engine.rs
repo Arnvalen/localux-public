@@ -227,6 +227,28 @@ async fn a_manual_command_is_not_delayed_by_another_silent_bulb() {
     assert_eq!(stop(&app, &run).await, StatusCode::NO_CONTENT);
 }
 
+/// Une étape de scène sans réponse n'est plus attendue quand on reprend la lampe.
+#[tokio::test(start_paused = true)]
+async fn a_manual_command_does_not_wait_for_the_silent_step_of_its_own_bulb() {
+    let (app, sim, _) = app_at("2026-11-09T21:00").await;
+    activate(&app, aurora()).await;
+    wait(2).await;
+    sim.set_delay(&id("sim-e14"), Duration::from_secs(15))
+        .unwrap();
+    wait(30).await; // L'étape de 30 s est partie et reste sans réponse.
+    sim.set_delay(&id("sim-e14"), Duration::ZERO).unwrap();
+    let asked = tokio::time::Instant::now();
+    let uri = "/api/devices/sim-e14/state";
+    let (status, _) = send(&app, Method::PUT, uri, json!({ "on": false })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        asked.elapsed() <= Duration::from_secs(1),
+        "extinction en {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(state(&app, "sim-e14").await["on"], false);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_scene_fading_to_off_dims_until_its_end_then_switches_off() {
     let (app, _, _) = app_at("2026-11-09T21:00").await;

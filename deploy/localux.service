@@ -12,7 +12,8 @@ Group=localux
 EnvironmentFile=/etc/localux/localux.env
 ExecStart=/opt/localux/bin/localux serve
 Restart=on-failure
-RestartSec=3
+# Plus long que la vie d'un message dans le réseau Thread (`drain`).
+RestartSec=5
 # /var/lib/localux : certificats, base de données et identifiants Matter (créé par systemd).
 StateDirectory=localux
 StateDirectoryMode=0750

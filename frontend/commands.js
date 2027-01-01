@@ -8,25 +8,56 @@ export function merge(pending, patch) {
   return next;
 }
 
-export function createOutbox(changed = () => {}) {
+/** Au-delà, une réponse normale serait arrivée : une demande plus récente n'attend pas davantage. */
+const OVERTAKE_MS = 1000;
+
+/**
+ * Une demande à la fois par lampe ou par pièce, et la dernière valeur de chaque réglage en attente.
+ * `send(corps, tour)` envoie ; `tour` porte l'identifiant de la demande (`key`), ceux des demandes doublées sans
+ * réponse (`replaces`), et `stale()`, vrai une fois que la demande a elle-même été doublée.
+ */
+export function createOutbox(changed = () => {}, overtakeMs = OVERTAKE_MS) {
   const slots = new Map();
+  /** Vrai dès qu'une demande plus récente attend et que celle en cours dure depuis `overtakeMs`. */
+  const overdue = (slot, since) => new Promise((resolve) => {
+    const check = () => {
+      clearTimeout(slot.timer);
+      if (!slot.pending) return;
+      const left = since + overtakeMs - Date.now();
+      if (left <= 0) resolve(true);
+      else slot.timer = setTimeout(check, left);
+    };
+    slot.arrived = check;
+    check();
+  });
   return {
     has: (key) => slots.has(key),
     async send(key, patch, send) {
       const slot = slots.get(key);
       if (slot) {
         slot.pending = slot.pending ? merge(slot.pending, patch) : patch;
+        slot.arrived();
         return;
       }
-      const mine = { pending: null };
+      const mine = { pending: null, arrived: () => {}, timer: undefined };
+      const unanswered = new Set();
       slots.set(key, mine);
       changed();
       try {
-        for (let next = patch; next; next = mine.pending, mine.pending = null) {
-          // Une panne courante n'efface pas une intention plus récente, notamment une extinction.
-          if (!(await send(next)) && !mine.pending) break;
+        for (let next = patch; next;) {
+          const turn = { key: crypto.randomUUID(), replaces: [...unanswered], stale: () => turn.over, over: false };
+          const answer = Promise.resolve(send(next, turn));
+          unanswered.add(turn.key);
+          answer.catch(() => {}).finally(() => unanswered.delete(turn.key));
+          turn.over = await Promise.race([answer.then(() => false), overdue(mine, Date.now())]);
+          const newer = mine.pending;
+          mine.pending = null;
+          // Une panne n'efface pas une intention plus récente. Celle qui double une demande sans réponse reprend
+          // aussi ce que l'autre n'a peut-être pas fait ; une extinction l'annule.
+          next = turn.over && newer.on !== false ? merge(next, newer) : newer;
         }
       } finally {
+        clearTimeout(mine.timer);
         slots.delete(key);
         changed();
       }

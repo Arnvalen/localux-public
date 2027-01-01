@@ -63,6 +63,57 @@ pub enum LightCommand {
     },
 }
 
+/// Ensemble d'attributs d'une lampe : marche, luminosité, couleur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scope(u8);
+
+impl Scope {
+    pub const NONE: Self = Self(0);
+    pub const ON: Self = Self(1);
+    pub const LEVEL: Self = Self(2);
+    /// Couleur ou blanc : une lampe n'affiche que l'un des deux.
+    pub const COLOR: Self = Self(4);
+    pub const ALL: Self = Self(7);
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    pub fn covers(self, other: Self) -> bool {
+        other.0 & !self.0 == 0
+    }
+    pub fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl LightCommand {
+    pub fn is_off(&self) -> bool {
+        matches!(
+            self,
+            Self::SetOn(false) | Self::SetBrightness { pct: 0, .. }
+        )
+    }
+
+    /// Attributs que la commande fixe sur la lampe.
+    pub fn writes(&self) -> Scope {
+        match self {
+            Self::SetOn(_) | Self::SetBrightness { pct: 0, .. } => Scope::ON,
+            Self::SetBrightness { .. } => Scope::ON.union(Scope::LEVEL),
+            Self::SetColorTemperature { .. } | Self::SetColor { .. } => Scope::COLOR,
+        }
+    }
+
+    /// Attributs sur lesquels la commande annule les demandes plus anciennes. Une extinction les
+    /// annule toutes : un réglage périmé ne doit ni la retarder ni rallumer la lampe.
+    pub fn claims(&self) -> Scope {
+        if self.is_off() {
+            Scope::ALL
+        } else {
+            self.writes()
+        }
+    }
+}
+
 /// Changement d'état partiel demandé par l'interface (tous les champs sont optionnels).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -420,5 +471,35 @@ mod tests {
         let parsed: Result<StateRequest, _> =
             serde_json::from_str(r##"{"on":true,"rgb":"#ff0000"}"##);
         assert!(parsed.is_err());
+    }
+
+    /// Hypothèses de `docs/preuve/File.lean` : une commande écrit toujours quelque chose, et annule
+    /// au moins ce qu'elle écrit.
+    #[test]
+    fn a_command_claims_at_least_what_it_writes() {
+        let level = |pct| LightCommand::SetBrightness {
+            pct,
+            transition_ms: 0,
+        };
+        let white = LightCommand::SetColorTemperature {
+            kelvin: 2700,
+            transition_ms: 0,
+        };
+        let color = LightCommand::SetColor {
+            color: ColorXy::D65,
+            transition_ms: 0,
+        };
+        let lit = Scope::ON.union(Scope::LEVEL);
+        for (command, writes, claims) in [
+            (LightCommand::SetOn(true), Scope::ON, Scope::ON),
+            (LightCommand::SetOn(false), Scope::ON, Scope::ALL),
+            (level(0), Scope::ON, Scope::ALL),
+            (level(40), lit, lit),
+            (white, Scope::COLOR, Scope::COLOR),
+            (color, Scope::COLOR, Scope::COLOR),
+        ] {
+            assert_eq!((command.writes(), command.claims()), (writes, claims));
+            assert!(claims.covers(writes) && writes != Scope::NONE);
+        }
     }
 }

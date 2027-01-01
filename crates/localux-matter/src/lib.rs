@@ -48,7 +48,7 @@ pub enum BackendError {
     Expired,
     #[error("identifiant de commande déjà utilisé avec un autre contenu")]
     Conflict,
-    #[error("commande remplacée par une extinction plus récente")]
+    #[error("commande remplacée par une demande plus récente")]
     Superseded,
     #[error("journal de commandes indisponible")]
     Journal,

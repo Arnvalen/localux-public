@@ -33,13 +33,21 @@ function paintSending() {
   }
 }
 
+/** Identifiant de la demande, et de celles qu'elle double : arrivées en retard, elles ne seront pas exécutées. */
+const orderHeaders = ({ key, replaces }) => ({ 'Idempotency-Key': key, ...(replaces.length && { 'Replaces-Keys': replaces.slice(-64).join(',') }) });
+
+/** Demande reprise par une plus récente, d'ici ou d'un autre téléphone : ce n'est pas une panne. */
+const replaced = (e) => (e.code ?? e.error) === 'command_superseded';
+
 function sendState(id, patch) {
-  return outbox.send(`device:${id}`, patch, async (body) => {
+  return outbox.send(`device:${id}`, patch, async (body, turn) => {
     try {
-      setDevice(await call(`/api/devices/${encodeURIComponent(id)}/state`, { method: 'PUT', body }));
+      const device = await call(`/api/devices/${encodeURIComponent(id)}/state`, { method: 'PUT', body, headers: orderHeaders(turn) });
+      if (!turn.stale()) setDevice(device);
       return true;
     } catch (e) {
-      toast(e.message);
+      if (turn.stale()) return false;
+      if (!replaced(e)) toast(e.message);
       attempt(async () => setDevice(await call(`/api/devices/${encodeURIComponent(id)}`)));
       return false;
     }
@@ -47,11 +55,13 @@ function sendState(id, patch) {
 }
 
 function sendRoom(roomId, patch) {
-  return outbox.send(`room:${roomId}`, patch, async (body) => {
-    const result = await attempt(() => call(`/api/rooms/${roomId}/state`, { method: 'PUT', body }));
-    if (!result) return false;
+  return outbox.send(`room:${roomId}`, patch, async (body, turn) => {
+    const result = await attempt(() => call(`/api/rooms/${roomId}/state`, { method: 'PUT', body, headers: orderHeaders(turn) })
+      .catch((e) => { if (!turn.stale()) throw e; }));
+    if (!result || turn.stale()) return false;
     result.updated.forEach(setDevice);
-    if (result.errors.length) toast(result.errors.map((e) => `${state.devices.get(e.device)?.name ?? e.device} : ${e.message}`).join(' · '));
+    const errors = result.errors.filter((e) => !replaced(e));
+    if (errors.length) toast(errors.map((e) => `${state.devices.get(e.device)?.name ?? e.device} : ${e.message}`).join(' · '));
     return true;
   });
 }

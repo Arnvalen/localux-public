@@ -68,21 +68,25 @@ Le [guide d'installation](docs/DEPLOY.md) couvre la carte SD, le routeur de bord
 | `crates/localux-store` | Stockage SQLite |
 | `crates/localux-server` | API HTTPS, moteur de scènes, ordonnanceur, files de commandes, interface embarquée |
 | `frontend/` | Application web en modules JavaScript simples, sans dépendance ni étape de construction |
+| `vendor/matter-controller` | Copie de la bibliothèque Matter avec [une correction](vendor/matter-controller/LOCALUX.md) : elle oublie une commande que plus personne n'attend |
 | `deploy/`, `scripts/` | Installation, entretien et contrôles |
 
 La partie que j'ai le plus reprise est l'[envoi des commandes](docs/NETWORK-COMMANDS.md) :
 
 - **Une file par ampoule.** Une ampoule qui ne répond pas ne ralentit pas les autres.
+- **Seule la dernière volonté est envoyée.** Un réglage remplacé par un plus récent ne quitte pas la file, et « éteindre » annule tout ce qui attend.
 - **Écrites avant d'être envoyées.** Les commandes manuelles vont d'abord dans SQLite. Après une coupure de courant, celles qui sont encore valables repartent.
 - **Un accusé de réception n'est pas un état.** Une ampoule peut accepter une commande sans obéir. Localux relit son état, et l'application vous le dit s'il n'a pas pu le confirmer.
 
-Sur mon Raspberry Pi 3B, l'accusé de réception arrivait en 123 ms et 128 ms (médianes des deux ampoules).
+La file a un [modèle mathématique](docs/THEORIE-FILE.md). [Lean](https://lean-lang.org/) vérifie les preuves que l'ampoule finit dans le dernier état accusé, malgré les messages perdus, en retard ou en double, et qu'aucune file qui ignore l'avenir ne garantit une attente plus courte quand les réglages se remplacent. Les preuves portent sur le modèle. Le code Rust y est relié par des essais aléatoires.
+
+Sur mon Raspberry Pi 3B, l'API a répondu en 175 ms et 113 ms (médianes de 12 commandes par ampoule), accusé de réception compris.
 
 ## Limites
 
 - Essayé avec **deux ampoules d'une seule marque**, sur un seul Raspberry Pi. D'autres lampes Matter marchent peut-être, je n'en ai essayé aucune.
 - Ni prises, ni détecteurs de mouvement. Les boutons et les capteurs d'air sont écrits et testés en simulation, mais je n'en ai pas encore, donc ils n'ont jamais été appairés en vrai.
-- Mon Pi utilise la version 1.3.0. La teinte de pièce et l'extinction au départ ont été essayées sur les vraies ampoules, une fois chacune. Deux corrections de la 1.1.2 ne l'ont pas été : ce qui se passe après une erreur radio pendant la description d'une ampoule, et quand une ampoule tarde à répondre juste avant une extinction.
+- Mon Pi utilise la version 1.3.1. La nouvelle file de commandes n'a tourné sur les vraies ampoules que dans des conditions normales. Je n'ai pas encore coupé le courant d'une ampoule pour voir si tout revient en ordre. La teinte de pièce et l'extinction au départ ont été essayées sur les vraies ampoules, une fois chacune. Deux corrections de la 1.1.2 ne l'ont pas été : ce qui se passe après une erreur radio pendant la description d'une ampoule, et quand une ampoule tarde à répondre juste avant une extinction.
 - Le départ n'est constaté que par le Wi-Fi. Couper le Wi-Fi du téléphone, ou une batterie vide, compte comme un départ. Si la box donne une autre adresse au téléphone, il faut la changer dans l'application.
 - La clé Thread décroche parfois quelques secondes. Localux réessaie, mais je n'ai pas trouvé la cause.
 - Il lit ce que l'ampoule déclare. Il ne peut pas voir si elle éclaire vraiment.
@@ -94,6 +98,7 @@ Sur mon Raspberry Pi 3B, l'accusé de réception arrivait en 123 ms et 128 ms (m
 cargo test --workspace                             # ampoules simulées, sans radio
 node --test scripts/command-transport-check.mjs    # file de commandes côté téléphone
 bash scripts/wifi-watchdog-check.sh                # décisions du chien de garde Wi-Fi
+lean docs/preuve/File.lean                         # preuves de la file de commandes (Lean 4.37.1)
 ```
 
 Pour développer : [docs/DEV.md](docs/DEV.md).

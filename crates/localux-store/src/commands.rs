@@ -25,6 +25,27 @@ pub struct StoredCommand {
     pub state_read: bool,
 }
 
+/// Demande à admettre, avec ce qu'elle rend caduc.
+pub struct Admission<'a> {
+    pub device: &'a DeviceId,
+    pub key: Option<&'a str>,
+    pub commands: &'a [LightCommand],
+    pub now_ms: i64,
+    pub expires_ms: i64,
+    /// Demandes en attente entièrement remplacées.
+    pub replaced: &'a [i64],
+    /// Identifiants que le client a remplacés sans savoir s'ils étaient arrivés. Un identifiant
+    /// encore inconnu est noté comme remplacé : s'il arrive en retard, il ne sera pas exécuté.
+    pub revoked: &'a [String],
+}
+
+impl StoredCommand {
+    /// Identifiant révoqué avant l'arrivée de sa demande.
+    pub fn is_revoked(&self) -> bool {
+        self.phase == CommandPhase::Superseded && self.commands.is_empty()
+    }
+}
+
 const COLUMNS: &str = "id, device, request_key, payload, phase, created_ms, expires_ms, attempts, error, result, state_read";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCommand> {
@@ -84,7 +105,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Transaction d'admission : (commande, nouvelle). Une réponse perdue peut être redemandée.
+    /// Admission simple : (commande, nouvelle). Une réponse perdue peut être redemandée.
     pub fn enqueue_command(
         &self,
         device: &DeviceId,
@@ -93,13 +114,27 @@ impl Store {
         now_ms: i64,
         expires_ms: i64,
     ) -> Result<(StoredCommand, bool)> {
+        self.admit_command(&Admission {
+            device,
+            key,
+            commands,
+            now_ms,
+            expires_ms,
+            replaced: &[],
+            revoked: &[],
+        })
+    }
+
+    /// Transaction d'admission : la nouvelle demande est écrite, celles qu'elle remplace sont
+    /// closes, tout ou rien. Un arrêt brutal ne peut donc pas faire revivre une demande remplacée.
+    pub fn admit_command(&self, new: &Admission<'_>) -> Result<(StoredCommand, bool)> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        if let Some(key) = key {
+        if let Some(key) = new.key {
             let existing = tx
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM commands WHERE device=?1 AND request_key=?2"),
-                    params![device.as_str(), key],
+                    params![new.device.as_str(), key],
                     row,
                 )
                 .optional()?;
@@ -109,7 +144,17 @@ impl Store {
         }
         // 256 résultats terminés conservés. Les demandes en attente ne sont jamais purgées.
         tx.execute("DELETE FROM commands WHERE id IN (SELECT id FROM commands WHERE phase IN ('\"acknowledged\"','\"failed\"','\"expired\"','\"superseded\"') ORDER BY id DESC LIMIT -1 OFFSET 256)", [])?;
-        tx.execute("INSERT INTO commands(device,request_key,payload,phase,created_ms,expires_ms) VALUES (?1,?2,?3,?4,?5,?6)", params![device.as_str(), key, serde_json::to_string(commands)?, serde_json::to_string(&CommandPhase::Queued)?, now_ms, expires_ms])?;
+        let superseded = serde_json::to_string(&CommandPhase::Superseded)?;
+        for id in new.replaced {
+            tx.execute(
+                "UPDATE commands SET phase=?2 WHERE id=?1",
+                params![id, superseded],
+            )?;
+        }
+        for key in new.revoked {
+            tx.execute("INSERT INTO commands(device,request_key,payload,phase,created_ms,expires_ms) SELECT ?1,?2,'[]',?3,?4,?4 WHERE NOT EXISTS (SELECT 1 FROM commands WHERE device=?1 AND request_key=?2)", params![new.device.as_str(), key, superseded, new.now_ms])?;
+        }
+        tx.execute("INSERT INTO commands(device,request_key,payload,phase,created_ms,expires_ms) VALUES (?1,?2,?3,?4,?5,?6)", params![new.device.as_str(), new.key, serde_json::to_string(new.commands)?, serde_json::to_string(&CommandPhase::Queued)?, new.now_ms, new.expires_ms])?;
         let record = tx.query_row(
             &format!("SELECT {COLUMNS} FROM commands WHERE id=?1"),
             [tx.last_insert_rowid()],
@@ -239,5 +284,49 @@ mod tests {
         assert_eq!(store.recent_commands().unwrap().len(), 3);
         let last = store.last_command(&device).unwrap().unwrap();
         assert_eq!((last.id, last.phase), (ids[2], CommandPhase::Failed));
+    }
+
+    #[test]
+    fn an_admission_closes_what_it_replaces_and_marks_unknown_keys() {
+        let store = Store::open_in_memory().unwrap();
+        let device = DeviceId::new("sim-e14");
+        let on = [LightCommand::SetOn(true)];
+        let old = store
+            .enqueue_command(&device, Some("old"), &on, 1, 10)
+            .unwrap()
+            .0;
+        let off = [LightCommand::SetOn(false)];
+        let revoked = ["old".to_string(), "late".to_string()];
+        let admission = Admission {
+            device: &device,
+            key: Some("off"),
+            commands: &off,
+            now_ms: 2,
+            expires_ms: 12,
+            replaced: &[old.id],
+            revoked: &revoked,
+        };
+        let (new, fresh) = store.admit_command(&admission).unwrap();
+        assert!(fresh);
+        let by_key = |key| store.command_by_key(&device, key).unwrap().unwrap();
+        // Une demande déjà connue garde son contenu ; un identifiant inconnu est noté à l'avance.
+        let old = by_key("old");
+        assert_eq!(
+            (old.phase, old.is_revoked()),
+            (CommandPhase::Superseded, false)
+        );
+        assert!(by_key("late").is_revoked());
+        let pending: Vec<i64> = store
+            .pending_commands()
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(pending, [new.id]);
+        // La dernière demande connue de la lampe reste la vraie.
+        assert_eq!(store.last_command(&device).unwrap().unwrap().id, new.id);
+        // Redemandée, l'admission ne change plus rien.
+        let (again, fresh) = store.admit_command(&admission).unwrap();
+        assert_eq!((again.id, fresh), (new.id, false));
     }
 }

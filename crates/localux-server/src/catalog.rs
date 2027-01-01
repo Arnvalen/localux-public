@@ -12,7 +12,7 @@ use localux_domain::{
 };
 use serde::Serialize;
 
-use crate::app::{ApiError, AppState, no_content};
+use crate::app::{ApiError, AppState, CommandKeys, command_keys, no_content};
 use crate::engine::{RunInfo, RunSource, StartRun};
 use crate::notice::Topic;
 
@@ -137,9 +137,9 @@ async fn set_room_state(
         .store
         .room(id)?
         .ok_or(ApiError::NotFound("pièce inconnue"))?;
-    let key = crate::app::command_key(&headers)?;
+    let keys = command_keys(&headers)?;
     Ok(Json(
-        apply_to_devices(&app, room.devices, &request, key.as_deref()).await,
+        apply_to_devices(&app, room.devices, &request, &keys).await,
     ))
 }
 
@@ -147,7 +147,7 @@ pub(crate) async fn apply_to_devices(
     app: &AppState,
     devices: Vec<DeviceId>,
     request: &StateRequest,
-    key: Option<&str>,
+    keys: &CommandKeys,
 ) -> RoomStateResult {
     let mut result = RoomStateResult {
         updated: Vec::new(),
@@ -158,15 +158,12 @@ pub(crate) async fn apply_to_devices(
     for device in devices {
         let app = app.clone();
         let request = request.clone();
-        let key = key.map(String::from);
+        let keys = keys.clone();
         let target = device.clone();
         let job = tokio::spawn(async move {
             match app.backend.device(&target).await {
                 Ok(snapshot) => match request.adapted_to(&snapshot.capabilities) {
-                    Some(adapted) => app
-                        .apply_request(&target, adapted, key.as_deref())
-                        .await
-                        .map(Some),
+                    Some(adapted) => app.apply_request(&target, adapted, &keys).await.map(Some),
                     None => Ok(None),
                 },
                 Err(e) => Err(ApiError::from(e)),

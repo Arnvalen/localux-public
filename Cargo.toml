@@ -6,9 +6,11 @@ members = [
     "crates/localux-server",
     "crates/localux-store",
 ]
+# La bibliothèque modifiée n'est pas un paquet de cet espace de travail.
+exclude = ["vendor"]
 
 [workspace.package]
-version = "1.3.0"
+version = "1.3.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -17,6 +19,11 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Copie modifiée : la bibliothèque oublie une commande que plus personne n'attend
+# (vendor/matter-controller/LOCALUX.md).
+[patch.crates-io]
+matter-controller = { path = "vendor/matter-controller" }
 
 [profile.release]
 opt-level = "s"

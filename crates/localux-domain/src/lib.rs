@@ -26,7 +26,8 @@ pub use alarm::{AlarmDefinition, AlarmError, AlarmId, MAX_ALARM_MINUTES, Occurre
 pub use capability::{Capabilities, KelvinRange};
 pub use color::{ColorError, ColorXy};
 pub use command::{
-    CommandDelivery, CommandError, CommandPhase, LightCommand, MAX_TRANSITION_MS, StateRequest,
+    CommandDelivery, CommandError, CommandPhase, LightCommand, MAX_TRANSITION_MS, Scope,
+    StateRequest,
 };
 pub use curfew::{CURFEW_CATCH_UP, CurfewDefinition, CurfewError, CurfewId, MAX_CURFEW_ROOMS};
 pub use device::{

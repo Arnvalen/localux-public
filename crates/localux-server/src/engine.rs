@@ -15,7 +15,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use localux_domain::{AlarmId, DeviceId, Keyframe, Plan, PlanPosition, PlanStep, SceneId};
@@ -328,7 +327,7 @@ struct Outcome {
 struct Lane {
     tx: mpsc::UnboundedSender<Action>,
     /// Change quand l'appareil change de main : ses étapes encore en file ne partent plus.
-    epoch: Arc<AtomicU64>,
+    epoch: watch::Sender<u64>,
 }
 
 impl Lane {
@@ -409,8 +408,8 @@ impl Task {
             }
             Request::Release(devices, reply) => {
                 self.release(&devices);
-                // Réponse quand les files de ces appareils sont vides : la commande manuelle part
-                // après la dernière étape envoyée.
+                // Réponse quand ces files n'ont plus rien à envoyer. L'étape en cours est lâchée :
+                // le registre de la lampe (`commands.rs`) garde l'ordre des envois.
                 let barriers: Vec<_> = devices
                     .iter()
                     .filter_map(|device| self.lanes.get(device))
@@ -628,7 +627,7 @@ impl Task {
         let lane = self.lane(&device);
         lane.send(Action::Step {
             seq,
-            epoch: lane.epoch.load(Ordering::Acquire),
+            epoch: *lane.epoch.borrow(),
             step: step.clone(),
             ends,
         });
@@ -689,12 +688,12 @@ impl Task {
         let (backend, outcomes) = (&self.backend, &self.outcomes_tx);
         self.lanes.entry(device.clone()).or_insert_with(|| {
             let (tx, rx) = mpsc::unbounded_channel();
-            let epoch = Arc::new(AtomicU64::new(0));
+            let (epoch, owner) = watch::channel(0);
             tokio::spawn(drive(
                 backend.clone(),
                 device.clone(),
                 rx,
-                epoch.clone(),
+                owner,
                 outcomes.clone(),
             ));
             Lane { tx, epoch }
@@ -707,7 +706,7 @@ impl Task {
         self.pending.remove(device);
         self.in_flight.remove(device);
         if let Some(lane) = self.lanes.get(device) {
-            lane.epoch.fetch_add(1, Ordering::AcqRel);
+            lane.epoch.send_modify(|epoch| *epoch += 1);
         }
     }
 
@@ -837,7 +836,7 @@ async fn drive(
     backend: Arc<dyn MatterBackend>,
     device: DeviceId,
     mut rx: mpsc::UnboundedReceiver<Action>,
-    epoch: Arc<AtomicU64>,
+    mut epoch: watch::Receiver<u64>,
     outcomes: mpsc::UnboundedSender<Outcome>,
 ) {
     let mut queue = VecDeque::new();
@@ -861,7 +860,7 @@ async fn drive(
                 mut step,
                 ends,
             } => {
-                let current = epoch.load(Ordering::Acquire);
+                let current = *epoch.borrow_and_update();
                 let replaced = queue
                     .iter()
                     .any(|a| matches!(a, Action::Step { epoch: e, .. } if *e == current));
@@ -870,7 +869,13 @@ async fn drive(
                 }
                 let left = ends.saturating_duration_since(Instant::now());
                 step.transition_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
-                let sent = send_step(backend.as_ref(), &step).await;
+                // Une commande manuelle n'attend pas la réponse à cette étape : la file de la
+                // lampe garde l'ordre, et cesse d'envoyer une étape abandonnée.
+                let sent = tokio::select! {
+                    biased;
+                    sent = send_step(backend.as_ref(), &step) => sent,
+                    Ok(()) = epoch.changed() => continue,
+                };
                 let _ = outcomes.send(Outcome {
                     device: device.clone(),
                     seq,
@@ -905,7 +910,8 @@ async fn send_step(backend: &dyn MatterBackend, step: &PlanStep) -> Sent {
         }
     };
     match tokio::time::timeout(COMMAND_TIMEOUT, backend.apply_batch(&step.device, commands)).await {
-        Ok(Ok(_)) => {}
+        // Reprise par une commande plus récente : plus rien à faire.
+        Ok(Ok(_) | Err(BackendError::Superseded)) => {}
         Ok(Err(
             e @ (BackendError::Unavailable { .. } | BackendError::Busy | BackendError::Expired),
         )) => {

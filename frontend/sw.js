@@ -2,7 +2,7 @@
 
 // Coquille de l'application en cache pour l'ouverture hors ligne. Les appels /api/ ne
 // sont jamais mis en cache : l'état affiché vient toujours du service.
-const CACHE = 'localux-shell-v9';
+const CACHE = 'localux-shell-v10';
 const SHELL = [
   '/', '/app.js', '/commands.js', '/state.js', '/ui.js', '/color.js', '/scenes.js', '/alarms.js', '/curfews.js', '/presence.js', '/accessories.js',
   '/style.css',

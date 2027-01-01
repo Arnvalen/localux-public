@@ -4,3 +4,7 @@ https://github.com/Arnvalen/localux-public
 
 This product includes Localux, a local smart-lighting gateway by Arnvalen
 that controls Matter over Thread bulbs from a Raspberry Pi.
+
+It contains a modified copy of matter-controller 0.18.3 (Apache-2.0),
+https://github.com/phunapps/matter-rust, in vendor/matter-controller.
+The changes are described in vendor/matter-controller/LOCALUX.md.

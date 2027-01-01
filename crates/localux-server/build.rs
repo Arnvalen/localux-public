@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Sources qui entrent dans le binaire, relatives à la racine du dépôt.
-const SOURCES: [&str; 4] = ["crates", "frontend", "Cargo.toml", "Cargo.lock"];
+const SOURCES: [&str; 5] = ["crates", "frontend", "vendor", "Cargo.toml", "Cargo.lock"];
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     // `--no-optional-locks` : `git status` ne réécrit pas l'index (pas de reconstruction en boucle).

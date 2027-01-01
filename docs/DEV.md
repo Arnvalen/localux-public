@@ -18,7 +18,7 @@ Aucun Docker, aucune machine virtuelle : zig sert de compilateur C et d'éditeur
 ## Commandes
 
 ```powershell
-cargo test --workspace                 # 209 tests (domaine, persistance, transport, adaptateur simulé, conversions Matter, API, moteur, réveils, couvre-feux, extinction au départ, boutons et capteurs, TLS, interface)
+cargo test --workspace                 # 225 tests (domaine, persistance, transport, adaptateur simulé, conversions Matter, API, moteur, réveils, couvre-feux, extinction au départ, boutons et capteurs, TLS, interface)
 node --test scripts/command-transport-check.mjs # regroupement, pertes et idempotence côté téléphone
 cargo clippy -p localux-server --features matter --all-targets   # code de l'adaptateur Matter réel (sans BLE sur Windows)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -49,7 +49,7 @@ Organisation du code :
 
 **Téléphone simulé** : avec l'adaptateur simulé, `PUT /api/sim/presence` avec `{"sighting":"seen"}` (`gone`, `unsure`) fixe le résultat des recherches suivantes. La vraie recherche s'essaie sur un réseau avec le test ignoré `a_real_phone_is_seen_and_a_free_address_is_gone` (variables `LOCALUX_TEST_PHONE`, adresse d'un téléphone présent, et `LOCALUX_TEST_FREE`, adresse libre).
 
-Contrat et limites du transport : [NETWORK-COMMANDS.md](NETWORK-COMMANDS.md). Les tests n'exécutent aucune commande sur les vraies lampes.
+Contrat et limites du transport : [NETWORK-COMMANDS.md](NETWORK-COMMANDS.md). Modèle et preuves : [THEORIE-FILE.md](THEORIE-FILE.md) ; `lean docs/preuve/File.lean` les vérifie (Lean 4.37.1, installé par [elan](https://github.com/leanprover/elan)). Bibliothèque Matter modifiée : [LOCALUX.md](../vendor/matter-controller/LOCALUX.md). Les tests n'exécutent aucune commande sur les vraies lampes.
 
 Les tests du moteur et des réveils suspendent le temps de Tokio (`start_paused`) : 20 minutes de scène passent en quelques millisecondes. Le contrôle de bout en bout de la PWA dans Edge est `scripts/pwa-check.mjs` (voir DEPLOY.md).
 

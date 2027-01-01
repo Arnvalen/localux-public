@@ -261,12 +261,16 @@ impl AppState {
         &self,
         id: &DeviceId,
         request: StateRequest,
-        key: Option<&str>,
+        keys: &CommandKeys,
     ) -> Result<DeviceSnapshot, ApiError> {
         let snapshot = self.backend.device(id).await?;
         // Validation contre les capacités réelles de l'appareil : aucune commande n'est simulée.
         let commands = request.into_commands(&snapshot.capabilities)?;
-        let prepared = self.commands.prepare(id, commands, key).await?;
+        let prepared = self
+            .commands
+            .prepare(id, commands, keys.own.as_deref())
+            .await?
+            .replacing(keys.replaced.clone());
         if !prepared.is_replay() {
             self.engine.release(vec![id.clone()]).await;
         }
@@ -615,28 +619,45 @@ async fn set_state(
 ) -> Result<Json<DeviceSnapshot>, ApiError> {
     let Json(request) = body?;
     let id = DeviceId::new(id);
-    let key = command_key(&headers)?;
-    Ok(Json(app.apply_request(&id, request, key.as_deref()).await?))
+    let keys = command_keys(&headers)?;
+    Ok(Json(app.apply_request(&id, request, &keys).await?))
 }
 
-pub(crate) fn command_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    headers
-        .get("Idempotency-Key")
-        .map(|v| {
-            let s = v
-                .to_str()
-                .map_err(|_| ApiError::BadRequest("Idempotency-Key invalide".into()))?;
-            if s.is_empty()
-                || s.len() > 128
-                || !s
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-            {
-                return Err(ApiError::BadRequest("Idempotency-Key invalide".into()));
-            }
-            Ok(s.to_string())
-        })
-        .transpose()
+/// Identifiants d'une demande : le sien, et ceux des demandes que le client a doublées.
+#[derive(Clone, Default)]
+pub(crate) struct CommandKeys {
+    own: Option<String>,
+    replaced: Vec<String>,
+}
+
+/// Demandes qu'une seule requête peut remplacer : bien plus qu'un téléphone n'en laisse sans réponse.
+const MAX_REPLACED: usize = 64;
+
+pub(crate) fn command_keys(headers: &HeaderMap) -> Result<CommandKeys, ApiError> {
+    let read = |name: &'static str| {
+        let invalid = || ApiError::BadRequest(format!("{name} invalide"));
+        let Some(value) = headers.get(name) else {
+            return Ok(Vec::new());
+        };
+        let keys: Vec<String> = value
+            .to_str()
+            .map_err(|_| invalid())?
+            .split(',')
+            .map(|key| key.trim().to_string())
+            .collect();
+        if keys.len() > MAX_REPLACED || !keys.iter().all(|key| commands::valid_key(key)) {
+            return Err(invalid());
+        }
+        Ok(keys)
+    };
+    let mut own = read("Idempotency-Key")?;
+    if own.len() > 1 {
+        return Err(ApiError::BadRequest("Idempotency-Key invalide".into()));
+    }
+    Ok(CommandKeys {
+        own: own.pop(),
+        replaced: read("Replaces-Keys")?,
+    })
 }
 
 /// Service en état de commander les lampes. Sans journal utilisable, toute commande est refusée :

@@ -70,21 +70,25 @@ The [installation guide](docs/DEPLOY.md) (in French) covers the SD card, the bor
 | `crates/localux-store` | SQLite storage |
 | `crates/localux-server` | HTTPS API, scene engine, scheduler, command queues, embedded web app |
 | `frontend/` | Web app in plain JavaScript modules, no dependency and no build step |
+| `vendor/matter-controller` | Copy of the Matter library with [one fix](vendor/matter-controller/LOCALUX.md): it forgets a command that nobody is waiting for any more |
 | `deploy/`, `scripts/` | Installation, maintenance and checks |
 
 The part I had to rework most is the [delivery of commands](docs/NETWORK-COMMANDS.md):
 
 - **One queue per bulb.** A bulb that does not answer does not slow down the others.
+- **Only the last wish is sent.** A setting replaced by a newer one never leaves the queue, and "off" cancels everything that is waiting.
 - **Written before being sent.** Manual commands go to SQLite first. After a power cut, those still valid are sent again.
 - **An acknowledgement is not a state.** A bulb can accept a command without obeying. Localux reads the state back, and the app tells you when it could not confirm it.
 
-On my Raspberry Pi 3B, the median time to a bulb's acknowledgement was 123 ms and 128 ms for the two bulbs.
+The queue has a [mathematical model](docs/THEORIE-FILE.md) (in French). [Lean](https://lean-lang.org/) checks the proofs that the bulb ends up in the last acknowledged state, despite lost, late and duplicated messages, and that no queue that cannot see the future guarantees a shorter wait when settings replace one another. The proofs cover the model. The Rust code is tied to it by random tests.
+
+On my Raspberry Pi 3B, the API replied in 175 ms and 113 ms (medians of 12 commands for each bulb), the bulb's acknowledgement included.
 
 ## Limits
 
 - Tested with **two bulbs of one brand**, on one Raspberry Pi. Other Matter lights may work, I have not tried any.
 - No plugs and no motion sensors. Buttons and air sensors are written and tested in simulation, but I do not own any yet, so they have never been paired for real.
-- My Pi runs version 1.3.0. Room tint and lights off when leaving have been tried on the real bulbs, once each. Two of the fixes made in 1.1.2 have not: what happens after a radio error while a bulb is being described, and when a bulb is slow to answer just before being turned off.
+- My Pi runs version 1.3.1. The new command queue has only run on the real bulbs in normal conditions. I have not yet cut the power of a bulb to see it recover. Room tint and lights off when leaving have been tried on the real bulbs, once each. Two of the fixes made in 1.1.2 have not: what happens after a radio error while a bulb is being described, and when a bulb is slow to answer just before being turned off.
 - Leaving is noticed through the Wi-Fi only. Turning the phone's Wi-Fi off, or an empty battery, counts as leaving. If the router gives the phone another address, you have to change it in the app.
 - The Thread stick sometimes drops out for a few seconds. Localux retries, but I have not found the cause.
 - It reads what the bulb reports. It cannot see whether the light is really on.
@@ -96,6 +100,7 @@ On my Raspberry Pi 3B, the median time to a bulb's acknowledgement was 123 ms an
 cargo test --workspace                             # simulated bulbs, no radio
 node --test scripts/command-transport-check.mjs    # phone side of the command queue
 bash scripts/wifi-watchdog-check.sh                # decisions of the Wi-Fi watchdog
+lean docs/preuve/File.lean                         # proofs of the command queue (Lean 4.37.1)
 ```
 
 ## With help from an AI

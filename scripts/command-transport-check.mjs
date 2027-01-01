@@ -28,6 +28,47 @@ test('une extinction en attente survit à l’échec du réglage précédent', a
   assert.deepEqual(sent, [{ brightness_pct: 20 }, { on: false }]);
 });
 
+test('une extinction double un réglage resté sans réponse, et le désigne', async () => {
+  const box = createOutbox(() => {}, 40); const silent = deferred(); const sent = [];
+  const send = async (body, turn) => { sent.push({ body, turn, at: Date.now() }); if (sent.length === 1) await silent.promise; return true; };
+  const asked = Date.now();
+  const first = box.send('e14', { brightness_pct: 20 }, send);
+  await box.send('e14', { on: false }, send);
+  assert.equal(sent.length, 1, 'une réponse normale a le temps d’arriver');
+  await first;
+  assert.deepEqual(sent.map((s) => s.body), [{ brightness_pct: 20 }, { on: false }]);
+  assert.ok(sent[1].at - asked >= 38, 'pas avant le délai');
+  assert.deepEqual(sent[1].turn.replaces, [sent[0].turn.key]);
+  assert.notEqual(sent[1].turn.key, sent[0].turn.key);
+  assert.deepEqual([sent[0].turn.stale(), sent[1].turn.stale()], [true, false], 'une réponse tardive est ignorée');
+  silent.resolve();
+});
+
+test('un réglage qui en double un autre reprend ce qu’il n’a peut-être pas fait', async () => {
+  const box = createOutbox(() => {}, 20); const silent = deferred(); const sent = [];
+  const send = async (body, turn) => { sent.push({ body, turn }); if (sent.length < 3) await silent.promise; return true; };
+  const first = box.send('e14', { brightness_pct: 20 }, send);
+  await box.send('e14', { color_temperature_k: 2700 }, send);
+  await new Promise((r) => setTimeout(r, 40));
+  await box.send('e14', { brightness_pct: 60 }, send);
+  await first;
+  assert.deepEqual(sent.map((s) => s.body), [
+    { brightness_pct: 20 },
+    { brightness_pct: 20, color_temperature_k: 2700 },
+    { brightness_pct: 60, color_temperature_k: 2700 },
+  ]);
+  assert.deepEqual(sent[2].turn.replaces, [sent[0].turn.key, sent[1].turn.key]);
+  silent.resolve();
+});
+
+test('sans demande plus récente, rien n’est doublé', async () => {
+  const box = createOutbox(() => {}, 10); const hold = deferred(); const turns = [];
+  const first = box.send('e14', { on: true }, async (_body, turn) => { turns.push(turn); await hold.promise; return true; });
+  await new Promise((r) => setTimeout(r, 40));
+  hold.resolve(); await first;
+  assert.equal(turns.length, 1); assert.equal(turns[0].stale(), false); assert.deepEqual(turns[0].replaces, []);
+});
+
 test('la fusion conserve les intentions exclusives de couleur et de marche', () => {
   assert.deepEqual(merge({ color_srgb: [255, 0, 0] }, { color_temperature_k: 2700 }), { color_temperature_k: 2700 });
   assert.deepEqual(merge({ brightness_pct: 70 }, { on: false }), { on: false });

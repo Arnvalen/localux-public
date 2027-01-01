@@ -224,6 +224,19 @@ fn brightness(pct: u8) -> LightCommand {
         transition_ms: 0,
     }
 }
+fn color(kelvin: u16) -> LightCommand {
+    LightCommand::SetColorTemperature {
+        kelvin,
+        transition_ms: 0,
+    }
+}
+fn phase(store: &Store, key: &str) -> CommandPhase {
+    store
+        .command_by_key(&id("sim-e14"), key)
+        .unwrap()
+        .unwrap()
+        .phase
+}
 fn send(
     bus: &Arc<CommandBus>,
     key: &str,
@@ -256,7 +269,11 @@ async fn manual_and_scene_batches_never_overlap_or_interleave() {
     a.await.unwrap().unwrap();
     b.await.unwrap().unwrap();
     assert!(!probe.overlap.load(Ordering::SeqCst));
-    assert_eq!(probe.commands(), [manual, scene].concat());
+    // La scène reprend la luminosité : celle de la demande manuelle, plus ancienne, ne part pas.
+    assert_eq!(
+        probe.commands(),
+        [vec![LightCommand::SetOn(true)], scene].concat()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -281,36 +298,246 @@ async fn a_slow_e14_does_not_block_the_e27() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn full_queue_rejects_without_journaling_or_sending_the_request() {
-    let (bus, probe, store) = setup(QueueConfig {
+async fn a_manual_request_is_never_refused_and_replaces_what_it_covers() {
+    let (bus, probe, store) = setup(config());
+    probe.delay("sim-e14", 300);
+    let first = send(&bus, "first", vec![LightCommand::SetOn(true)]);
+    probe.started(1).await;
+    // Bien plus de demandes que l'ancienne file n'en acceptait (17).
+    let mut others = Vec::new();
+    for pct in 1..=40 {
+        others.push(send(&bus, &format!("level-{pct}"), vec![brightness(pct)]));
+        others.push(send(
+            &bus,
+            &format!("white-{pct}"),
+            vec![color(2200 + u16::from(pct))],
+        ));
+        tokio::task::yield_now().await;
+    }
+    first.await.unwrap().unwrap();
+    let mut results = Vec::new();
+    for other in others {
+        results.push(other.await.unwrap());
+    }
+    let last = results.len() - 2;
+    assert!(
+        results[..last]
+            .iter()
+            .all(|r| matches!(r, Err(BackendError::Superseded)))
+    );
+    assert!(results[last..].iter().all(Result::is_ok));
+    assert_eq!(
+        probe.commands(),
+        vec![LightCommand::SetOn(true), brightness(40), color(2240)]
+    );
+    assert_eq!(phase(&store, "level-39"), CommandPhase::Superseded);
+    assert_eq!(phase(&store, "level-40"), CommandPhase::Acknowledged);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_scene_steps_stay_bounded() {
+    let (bus, probe, _) = setup(QueueConfig {
         capacity: 1,
         ..config()
     });
-    probe.delay("sim-e14", 1000);
+    probe.delay("sim-e14", 300);
     let first = send(&bus, "first", vec![brightness(10)]);
     probe.started(1).await;
-    let prepared = bus
-        .prepare(&id("sim-e14"), vec![brightness(20)], Some("second"))
+    let step = |pct| {
+        let bus = bus.clone();
+        tokio::spawn(async move { bus.apply(&id("sim-e14"), brightness(pct)).await })
+    };
+    let waiting = step(20);
+    tokio::task::yield_now().await;
+    assert!(matches!(step(30).await.unwrap(), Err(BackendError::Busy)));
+    let manual = send(&bus, "manual", vec![color(3000)]);
+    first.await.unwrap().unwrap();
+    waiting.await.unwrap().unwrap();
+    manual.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_off_does_not_wait_for_a_silent_setting() {
+    let (bus, probe, store) = setup(config());
+    probe.delay("sim-e14", 600_000);
+    let start = Instant::now();
+    let setting = send(&bus, "setting", vec![brightness(80)]);
+    probe.started(1).await;
+    sleep(Duration::from_secs(3)).await;
+    probe.delay("sim-e14", 100);
+    bus.submit(
+        &id("sim-e14"),
+        vec![LightCommand::SetOn(false)],
+        Some("off"),
+    )
+    .await
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_millis(3200));
+    assert!(matches!(
+        setting.await.unwrap(),
+        Err(BackendError::Superseded)
+    ));
+    assert_eq!(phase(&store, "setting"), CommandPhase::Superseded);
+    assert_eq!(
+        probe.commands(),
+        vec![brightness(80), LightCommand::SetOn(false)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_state_read_gives_way_to_the_next_request() {
+    let (bus, probe, _) = setup(config());
+    *probe.read_delay.lock().unwrap() = Duration::from_secs(4);
+    bus.submit(&id("sim-e14"), vec![brightness(80)], Some("setting"))
         .await
         .unwrap();
-    assert!(matches!(
-        bus.prepare(&id("sim-e14"), vec![brightness(30)], Some("full"))
-            .await,
-        Err(BackendError::Busy)
-    ));
-    assert!(
-        store
-            .command_by_key(&id("sim-e14"), "full")
-            .unwrap()
-            .is_none()
+    sleep(Duration::from_millis(200)).await;
+    let asked = Instant::now();
+    bus.submit(
+        &id("sim-e14"),
+        vec![LightCommand::SetOn(false)],
+        Some("off"),
+    )
+    .await
+    .unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(50));
+}
+
+/// Un message abandonné peut encore arriver : la commande accusée ensuite est répétée une fois ce
+/// message éteint. Sans abandon, aucune répétition.
+#[tokio::test(start_paused = true)]
+async fn the_last_command_is_repeated_once_after_an_abandoned_message() {
+    let (bus, probe, store) = setup(config());
+    probe.delay("sim-e14", 600_000);
+    let old = send(&bus, "old", vec![brightness(80)]);
+    probe.started(1).await;
+    sleep(Duration::from_secs(1)).await;
+    probe.delay("sim-e14", 50);
+    let start = Instant::now();
+    send(&bus, "off", vec![LightCommand::SetOn(false)])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old.await.unwrap().is_err());
+    sleep(Duration::from_secs(60)).await;
+    let log = probe.log.lock().unwrap().clone();
+    assert_eq!(log.len(), 3, "une seule répétition : {log:?}");
+    assert_eq!(log[2].1, LightCommand::SetOn(false));
+    assert!(log[2].2 - start >= Duration::from_secs(5));
+    assert_eq!(phase(&store, "off"), CommandPhase::Acknowledged);
+    drop(log);
+    send(&bus, "later", vec![brightness(30)])
+        .await
+        .unwrap()
+        .unwrap();
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(probe.commands().len(), 4);
+}
+
+/// Une vieille couleur en retard ne doit pas réapparaître au prochain allumage : la couleur accusée
+/// est répétée même si la lampe a été éteinte entre-temps, et rien ne la rallume.
+#[tokio::test(start_paused = true)]
+async fn a_color_is_repeated_even_after_a_switch_off() {
+    let (bus, probe, _) = setup(config());
+    probe.delay("sim-e14", 600_000);
+    let old = send(&bus, "old", vec![color(2700)]);
+    probe.started(1).await;
+    sleep(Duration::from_secs(1)).await;
+    probe.delay("sim-e14", 50);
+    for (key, command) in [
+        ("white", color(4000)),
+        ("level", brightness(80)),
+        ("off", LightCommand::SetOn(false)),
+    ] {
+        send(&bus, key, vec![command]).await.unwrap().unwrap();
+    }
+    assert!(old.await.unwrap().is_err());
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        probe.commands(),
+        vec![
+            color(2700),
+            color(4000),
+            brightness(80),
+            LightCommand::SetOn(false),
+            color(4000)
+        ]
     );
-    let second = {
-        let bus = bus.clone();
-        tokio::spawn(async move { bus.submit_prepared(prepared).await })
-    };
-    first.await.unwrap().unwrap();
-    second.await.unwrap().unwrap();
-    assert_eq!(probe.commands(), vec![brightness(10), brightness(20)]);
+}
+
+/// Une commande plus récente, restée sans réponse, a peut-être été exécutée : rien de plus ancien
+/// n'est répété par-dessus.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_repeated_over_a_newer_unanswered_command() {
+    let (bus, probe, store) = setup(QueueConfig {
+        lifetime: Duration::from_secs(3),
+        ..config()
+    });
+    probe.delay("sim-e14", 600_000);
+    let first = send(&bus, "first", vec![brightness(80)]);
+    probe.started(1).await;
+    sleep(Duration::from_secs(1)).await;
+    probe.delay("sim-e14", 50);
+    send(&bus, "second", vec![brightness(40)])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.await.unwrap().is_err());
+    probe.delay("sim-e14", 600_000);
+    assert!(
+        send(&bus, "off", vec![LightCommand::SetOn(false)])
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(phase(&store, "off"), CommandPhase::Expired);
+    probe.delay("sim-e14", 50);
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(probe.commands().last(), Some(&LightCommand::SetOn(false)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_overtaken_by_its_client_is_not_executed_when_it_arrives_late() {
+    let (bus, probe, store) = setup(config());
+    let newer = bus
+        .prepare(&id("sim-e14"), vec![brightness(20)], Some("newer"))
+        .await
+        .unwrap()
+        .replacing(vec!["late".into()]);
+    bus.submit_prepared(newer).await.unwrap();
+    assert!(matches!(
+        bus.submit(&id("sim-e14"), vec![brightness(90)], Some("late"))
+            .await,
+        Err(BackendError::Superseded)
+    ));
+    assert_eq!(probe.commands(), vec![brightness(20)]);
+    assert_eq!(phase(&store, "late"), CommandPhase::Superseded);
+}
+
+/// Après un arrêt, seules repartent les demandes que le registre aurait gardées.
+#[tokio::test(start_paused = true)]
+async fn recovery_rebuilds_the_register() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    for (key, command) in [
+        ("white", color(3000)),
+        ("level", brightness(70)),
+        ("newer", brightness(30)),
+    ] {
+        store
+            .enqueue_command(&id("sim-e14"), Some(key), &[command], now, now + 20_000)
+            .unwrap();
+    }
+    let probe = Probe::new();
+    let bus = CommandBus::new(probe.clone(), store.clone(), config());
+    bus.recover(true).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(probe.commands(), vec![color(3000), brightness(30)]);
+    assert_eq!(phase(&store, "level"), CommandPhase::Superseded);
+    assert_eq!(phase(&store, "newer"), CommandPhase::Acknowledged);
 }
 
 #[tokio::test(start_paused = true)]
@@ -379,7 +606,7 @@ async fn an_expired_command_is_not_sent_late() {
     probe.delay("sim-e14", 1000);
     let first = send(&bus, "first", vec![brightness(10)]);
     probe.started(1).await;
-    let second = send(&bus, "expired", vec![brightness(20)]);
+    let second = send(&bus, "expired", vec![color(3000)]);
     assert!(matches!(first.await.unwrap(), Err(BackendError::Expired)));
     assert!(matches!(second.await.unwrap(), Err(BackendError::Expired)));
     assert_eq!(
@@ -390,11 +617,11 @@ async fn an_expired_command_is_not_sent_late() {
             .phase,
         CommandPhase::Expired
     );
-    assert!(!probe.commands().contains(&brightness(20)));
+    assert_eq!(probe.commands(), vec![brightness(10)]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn switch_off_supersedes_old_waiting_settings_but_keeps_later_intent() {
+async fn switch_off_supersedes_every_old_setting_and_yields_to_a_later_intent() {
     let (bus, probe, store) = setup(config());
     probe.delay("sim-e14", 100);
     let first = send(&bus, "active", vec![brightness(10)]);
@@ -406,7 +633,7 @@ async fn switch_off_supersedes_old_waiting_settings_but_keeps_later_intent() {
     let newer = send(&bus, "newer", vec![brightness(80)]);
     first.await.unwrap().unwrap();
     assert!(matches!(old.await.unwrap(), Err(BackendError::Superseded)));
-    off.await.unwrap().unwrap();
+    assert!(matches!(off.await.unwrap(), Err(BackendError::Superseded)));
     newer.await.unwrap().unwrap();
     assert_eq!(
         store
@@ -416,10 +643,7 @@ async fn switch_off_supersedes_old_waiting_settings_but_keeps_later_intent() {
             .phase,
         CommandPhase::Superseded
     );
-    assert_eq!(
-        probe.commands(),
-        vec![brightness(10), LightCommand::SetOn(false), brightness(80)]
-    );
+    assert_eq!(probe.commands(), vec![brightness(10), brightness(80)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -530,13 +754,22 @@ async fn disk_journal_recovers_only_unfinished_and_unexpired_setters() {
 }
 
 async fn with_key(app: &Router, payload: Value, key: &str) -> (StatusCode, Value) {
-    let request = Request::builder()
+    with_headers(app, payload, &[("Idempotency-Key", key)]).await
+}
+
+async fn with_headers(
+    app: &Router,
+    payload: Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
         .method(Method::PUT)
         .uri("/api/devices/sim-e14/state")
-        .header("Content-Type", "application/json")
-        .header("Idempotency-Key", key)
-        .body(Body::from(payload.to_string()))
-        .unwrap();
+        .header("Content-Type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from(payload.to_string())).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -574,6 +807,35 @@ async fn api_deduplicates_requests_and_journal_requires_authentication() {
             .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Le téléphone a doublé `old-1` et `old-2` sans savoir si elles étaient arrivées.
+#[tokio::test(start_paused = true)]
+async fn api_ignores_a_request_its_client_has_replaced() {
+    let (app, sim) = common::app(None).await;
+    let off = [
+        ("Idempotency-Key", "off"),
+        ("Replaces-Keys", "old-1, old-2"),
+    ];
+    let (status, _) = with_headers(&app, json!({"on": false}), &off).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut events = sim.subscribe();
+    for key in ["old-1", "old-2"] {
+        let (status, body) = with_key(&app, json!({"brightness_pct": 80}), key).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "command_superseded");
+    }
+    assert!(events.try_recv().is_err(), "la lampe n'a rien reçu");
+    assert_eq!(
+        common::get(&app, "/api/devices/sim-e14").await["state"]["on"],
+        false
+    );
+    let many = vec!["k"; 65].join(",");
+    for invalid in ["", "a,,b", "é", many.as_str()] {
+        let headers = [("Idempotency-Key", "other"), ("Replaces-Keys", invalid)];
+        let (status, _) = with_headers(&app, json!({"on": true}), &headers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -732,7 +994,8 @@ async fn simultaneous_duplicate_admissions_cannot_preempt_twice() {
 #[tokio::test(start_paused = true)]
 async fn a_slow_initial_connection_is_allowed_without_overlapping_retries() {
     let (bus, probe, store) = setup(config());
-    probe.delay("sim-e14", 6000);
+    // Le premier essai, limité à 6 s, ne suffit pas ; le suivant va au bout.
+    probe.delay("sim-e14", 15_000);
     bus.submit(
         &id("sim-e14"),
         vec![brightness(55)],
@@ -744,8 +1007,8 @@ async fn a_slow_initial_connection_is_allowed_without_overlapping_retries() {
         .command_by_key(&id("sim-e14"), "first-connection")
         .unwrap()
         .unwrap();
-    assert_eq!(record.attempts, 1);
-    assert_eq!(probe.commands().len(), 1);
+    assert_eq!(record.attempts, 2);
+    assert!(!probe.overlap.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]

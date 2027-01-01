@@ -30,3 +30,12 @@ jobs:
       - run: bash scripts/wifi-watchdog-check.sh
       - run: cargo install cargo-audit --locked && cargo audit
         if: always()
+
+  # Preuves de la file de commandes (docs/THEORIE-FILE.md).
+  preuves:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+      - run: ~/.elan/bin/lean -DwarningAsError=true docs/preuve/File.lean

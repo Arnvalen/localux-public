@@ -20,7 +20,7 @@ mod accessories;
 mod commands;
 mod presence;
 pub use accessories::Measurement;
-pub use commands::{CommandPhase, StoredCommand};
+pub use commands::{Admission, CommandPhase, StoredCommand};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
