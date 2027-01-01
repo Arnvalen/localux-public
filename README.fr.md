@@ -86,10 +86,11 @@ Sur mon Raspberry Pi 3B, l'API a répondu en 175 ms et 113 ms (médianes de 12 c
 
 - Essayé avec **deux ampoules d'une seule marque**, sur un seul Raspberry Pi. D'autres lampes Matter marchent peut-être, je n'en ai essayé aucune.
 - Ni prises, ni détecteurs de mouvement. Les boutons et les capteurs d'air sont écrits et testés en simulation, mais je n'en ai pas encore, donc ils n'ont jamais été appairés en vrai.
-- Mon Pi utilise la version 1.3.1. La nouvelle file de commandes n'a tourné sur les vraies ampoules que dans des conditions normales. Je n'ai pas encore coupé le courant d'une ampoule pour voir si tout revient en ordre. La teinte de pièce et l'extinction au départ ont été essayées sur les vraies ampoules, une fois chacune. Deux corrections de la 1.1.2 ne l'ont pas été : ce qui se passe après une erreur radio pendant la description d'une ampoule, et quand une ampoule tarde à répondre juste avant une extinction.
+- Mon Pi utilise la version 1.3.2. La nouvelle file de commandes n'a tourné sur les vraies ampoules que dans des conditions normales. Je n'ai pas encore coupé le courant d'une ampoule pour voir si tout revient en ordre. La teinte de pièce et l'extinction au départ ont été essayées sur les vraies ampoules, une fois chacune. Deux corrections de la 1.1.2 ne l'ont pas été : ce qui se passe après une erreur radio pendant la description d'une ampoule, et quand une ampoule tarde à répondre juste avant une extinction.
 - Le départ n'est constaté que par le Wi-Fi. Couper le Wi-Fi du téléphone, ou une batterie vide, compte comme un départ. Si la box donne une autre adresse au téléphone, il faut la changer dans l'application.
 - La clé Thread décroche parfois quelques secondes. Localux réessaie, mais je n'ai pas trouvé la cause.
 - Il lit ce que l'ampoule déclare. Il ne peut pas voir si elle éclaire vraiment.
+- L'ampoule E14 a un défaut (micrologiciel 1.2.0) : quand des fondus de couleur et de luminosité s'enchaînent sans pause, comme dans le réveil avant la 1.3.2, elle scintille, puis reste allumée alors qu'elle se déclare éteinte. Je l'ai constaté cinq fois sur cinq. Chaque fondu finit maintenant 1 s avant le suivant, et les deux essais faits avec cette pause se sont bien passés. Je ne connais pas la cause exacte dans l'ampoule. Si elle se bloque, il faut l'allumer, choisir du bleu, puis l'éteindre.
 - C'est un projet personnel, pas un produit certifié Matter.
 
 ## Tests

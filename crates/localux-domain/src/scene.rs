@@ -27,6 +27,11 @@ pub const MAX_EDITOR_BYTES: usize = 4_096;
 /// Fondu d'entrée par défaut.
 pub const DEFAULT_FADE_MS: u32 = 800;
 
+/// Repos laissé à la lampe entre deux fondus qui se suivent. Sans lui, chaque fondu remplace le
+/// précédent à l'instant où il finit : la KAJPLATS E14 (micrologiciel 1.2.0) se met alors à
+/// scintiller, puis reste allumée après « éteindre ».
+const FADE_GAP_MS: u32 = 1_000;
+
 /// Après un redémarrage, un point clé déjà atteint est réappliqué avec ce fondu.
 const RESTORE_MS: u32 = 1_000;
 
@@ -284,7 +289,11 @@ impl SceneDefinition {
                     at_ms: 0,
                     device: t.device.clone(),
                     target: *k,
-                    transition_ms: self.fade_ms,
+                    transition_ms: if self.is_static() {
+                        self.fade_ms
+                    } else {
+                        spaced(self.fade_ms)
+                    },
                 })
             })
             .collect();
@@ -335,13 +344,19 @@ fn check_segment(device: &DeviceId, duration_ms: u32) -> Result<(), SceneError> 
     Ok(())
 }
 
-/// Étapes d'un segment qui part à `at_ms` vers `target` en `transition_ms`.
+/// Durée d'un fondu suivi d'un autre : le repos est pris sur sa fin, au plus la moitié.
+fn spaced(duration_ms: u32) -> u32 {
+    duration_ms - FADE_GAP_MS.min(duration_ms / 2)
+}
+
+/// Étapes d'un segment qui part à `at_ms` vers `target` et dure `duration_ms`, repos compris.
 ///
 /// Éteindre une lampe est immédiat : un segment qui finit éteint descend d'abord au minimum
 /// pendant toute sa durée, puis éteint la lampe à son terme.
-fn segment(device: &DeviceId, at_ms: u32, target: Keyframe, transition_ms: u32) -> Vec<PlanStep> {
+fn segment(device: &DeviceId, at_ms: u32, target: Keyframe, duration_ms: u32) -> Vec<PlanStep> {
     let at_ms = u64::from(at_ms);
-    if target.brightness_pct > 0 || transition_ms == 0 {
+    let transition_ms = spaced(duration_ms);
+    if target.brightness_pct > 0 || duration_ms == 0 {
         return vec![PlanStep {
             at_ms,
             device: device.clone(),
@@ -360,7 +375,7 @@ fn segment(device: &DeviceId, at_ms: u32, target: Keyframe, transition_ms: u32) 
             transition_ms,
         },
         PlanStep {
-            at_ms: at_ms + u64::from(transition_ms),
+            at_ms: at_ms + u64::from(duration_ms),
             device: device.clone(),
             target,
             transition_ms: 0,
@@ -416,12 +431,11 @@ impl Plan {
         };
         // À l'activation, le fondu est toujours envoyé, même de durée nulle.
         if elapsed_ms == 0 || elapsed_ms < self.intro_ms {
-            let left = remaining(self.intro_ms, elapsed_ms);
             let steps = self
                 .intro
                 .iter()
                 .map(|s| PlanStep {
-                    transition_ms: left,
+                    transition_ms: remaining(u64::from(s.transition_ms), elapsed_ms),
                     ..s.clone()
                 })
                 .collect();
@@ -442,13 +456,20 @@ impl Plan {
                 .iter()
                 .rev()
                 .find(|s| s.device == first.device);
+            // Un point clé réappliqué finit son fondu avant l'étape suivante de la lampe.
+            let restore_ms = self.steps[cursor..]
+                .iter()
+                .find(|s| s.device == first.device)
+                .map_or(RESTORE_MS, |next| {
+                    RESTORE_MS.min(spaced(remaining(next.at_ms, in_cycle)))
+                });
             let step = match current {
                 Some(s) => {
                     let end = s.at_ms + u64::from(s.transition_ms);
                     let left = if end > in_cycle {
                         remaining(end, in_cycle)
                     } else {
-                        RESTORE_MS
+                        restore_ms
                     };
                     PlanStep {
                         transition_ms: left,
@@ -456,7 +477,7 @@ impl Plan {
                     }
                 }
                 None => PlanStep {
-                    transition_ms: RESTORE_MS,
+                    transition_ms: restore_ms,
                     ..first.clone()
                 },
             };
@@ -702,7 +723,7 @@ mod tests {
     fn sunset_plan_has_one_command_per_segment() {
         let plan = sunset().plan();
         assert_eq!(plan.intro.len(), 2);
-        assert!(plan.intro.iter().all(|s| s.transition_ms == 1_000));
+        assert!(plan.intro.iter().all(|s| s.transition_ms == 500));
         // E14 : 2 segments, E27 : 1 segment. Aucune image intermédiaire.
         let at: Vec<_> = plan
             .steps
@@ -712,9 +733,9 @@ mod tests {
         assert_eq!(
             at,
             vec![
-                (0, "color", 600_000),
-                (0, "white", 1_200_000),
-                (600_000, "color", 600_000)
+                (0, "color", 599_000),
+                (0, "white", 1_199_000),
+                (600_000, "color", 599_000)
             ]
         );
         assert_eq!(plan.total_ms(), Some(1_201_000));
@@ -737,10 +758,7 @@ mod tests {
             .map(|s| (s.at_ms, s.target.brightness_pct, s.transition_ms))
             .collect();
         // Au minimum pendant 10 s, éteinte à 10 s, puis rallumée progressivement.
-        assert_eq!(
-            at,
-            vec![(0, 1, 10_000), (10_000, 0, 0), (10_000, 40, 10_000)]
-        );
+        assert_eq!(at, vec![(0, 1, 9_000), (10_000, 0, 0), (10_000, 40, 9_000)]);
 
         // Reprise après l'extinction : la lampe reste éteinte jusqu'au segment suivant.
         let mut off = s.clone();
@@ -750,7 +768,7 @@ mod tests {
         let (steps, _) = plan.resume_at(1_000 + 4_000).unwrap();
         assert_eq!(
             (steps[0].target.brightness_pct, steps[0].transition_ms),
-            (1, 6_000)
+            (1, 5_000)
         );
         assert_eq!(plan.resume_at(1_000 + 10_000), None);
     }
@@ -771,7 +789,7 @@ mod tests {
         );
         let plan = s.plan();
         let wrap = plan.steps.last().unwrap();
-        assert_eq!((wrap.at_ms, wrap.transition_ms), (40_000, 20_000));
+        assert_eq!((wrap.at_ms, wrap.transition_ms), (40_000, 19_000));
         assert_eq!(wrap.target, s.tracks[0].keyframes[0]);
         assert_eq!(plan.total_ms(), None);
     }
@@ -794,7 +812,7 @@ mod tests {
     fn resume_continues_each_segment_with_its_remaining_time() {
         let plan = sunset().plan();
         // Pendant le fondu : on termine le fondu.
-        let (steps, pos) = plan.resume_at(400).unwrap();
+        let (steps, pos) = plan.resume_at(200).unwrap();
         assert_eq!(
             pos,
             PlanPosition {
@@ -802,7 +820,7 @@ mod tests {
                 cursor: 0
             }
         );
-        assert!(steps.iter().all(|s| s.transition_ms == 600));
+        assert!(steps.iter().all(|s| s.transition_ms == 300));
 
         // 15 min après le début du cycle : E14 dans son 2e segment, E27 dans son unique segment.
         let (steps, pos) = plan.resume_at(1_000 + 900_000).unwrap();
@@ -810,12 +828,12 @@ mod tests {
         let color = steps.iter().find(|s| s.device.as_str() == "color").unwrap();
         assert_eq!(
             (color.target.brightness_pct, color.transition_ms),
-            (5, 300_000)
+            (5, 299_000)
         );
         let white = steps.iter().find(|s| s.device.as_str() == "white").unwrap();
         assert_eq!(
             (white.target.color_temperature_k, white.transition_ms),
-            (Some(2200), 300_000)
+            (Some(2200), 299_000)
         );
 
         // Après la fin : rien à reprendre.
@@ -844,7 +862,65 @@ mod tests {
             "prochaine étape : la première du cycle suivant"
         );
         assert_eq!(steps[0].target, s.tracks[0].keyframes[0]);
-        assert_eq!(steps[0].transition_ms, 15_000);
+        assert_eq!(steps[0].transition_ms, 14_000);
+    }
+
+    /// Fins de fondu et départs d'une lampe : chaque fondu se repose avant le départ suivant.
+    fn assert_rests(plan: &Plan, device: &str) {
+        let mut ends = plan
+            .intro
+            .iter()
+            .find(|s| s.device.as_str() == device)
+            .map(|s| u64::from(s.transition_ms))
+            .unwrap();
+        for s in plan.steps.iter().filter(|s| s.device.as_str() == device) {
+            let at = plan.intro_ms + s.at_ms;
+            assert!(
+                ends < at,
+                "{device} : fondu fini à {ends} ms, suivant à {at} ms"
+            );
+            ends = at + u64::from(s.transition_ms);
+        }
+        if plan.repeat {
+            assert!(
+                ends < plan.intro_ms + plan.cycle_ms,
+                "{device} : retour de boucle"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fade_always_ends_before_the_next_one_starts() {
+        let plan = sunset().plan();
+        assert_rests(&plan, "color");
+        assert_rests(&plan, "white");
+        // Segments les plus courts permis, en boucle.
+        let quick = scene(
+            3_000,
+            true,
+            vec![(
+                "color",
+                vec![
+                    xy(0, 80, 0.6, 0.38),
+                    xy(1_000, 40, 0.2, 0.5),
+                    xy(2_000, 80, 0.15, 0.1),
+                ],
+            )],
+        );
+        quick.clone().validate(caps).unwrap();
+        assert_rests(&quick.plan(), "color");
+    }
+
+    #[test]
+    fn resume_during_the_rest_ends_before_the_next_step() {
+        // 400 ms avant le deuxième segment de l'E14, pendant le repos du premier.
+        let (steps, pos) = sunset().plan().resume_at(1_000 + 599_600).unwrap();
+        assert_eq!(pos.cursor, 2);
+        let color = steps.iter().find(|s| s.device.as_str() == "color").unwrap();
+        assert_eq!(
+            (color.target.brightness_pct, color.transition_ms),
+            (50, 200)
+        );
     }
 
     #[test]

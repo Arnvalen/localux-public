@@ -88,10 +88,11 @@ On my Raspberry Pi 3B, the API replied in 175 ms and 113 ms (medians of 12 comma
 
 - Tested with **two bulbs of one brand**, on one Raspberry Pi. Other Matter lights may work, I have not tried any.
 - No plugs and no motion sensors. Buttons and air sensors are written and tested in simulation, but I do not own any yet, so they have never been paired for real.
-- My Pi runs version 1.3.1. The new command queue has only run on the real bulbs in normal conditions. I have not yet cut the power of a bulb to see it recover. Room tint and lights off when leaving have been tried on the real bulbs, once each. Two of the fixes made in 1.1.2 have not: what happens after a radio error while a bulb is being described, and when a bulb is slow to answer just before being turned off.
+- My Pi runs version 1.3.2. The new command queue has only run on the real bulbs in normal conditions. I have not yet cut the power of a bulb to see it recover. Room tint and lights off when leaving have been tried on the real bulbs, once each. Two of the fixes made in 1.1.2 have not: what happens after a radio error while a bulb is being described, and when a bulb is slow to answer just before being turned off.
 - Leaving is noticed through the Wi-Fi only. Turning the phone's Wi-Fi off, or an empty battery, counts as leaving. If the router gives the phone another address, you have to change it in the app.
 - The Thread stick sometimes drops out for a few seconds. Localux retries, but I have not found the cause.
 - It reads what the bulb reports. It cannot see whether the light is really on.
+- The E14 bulb has a defect (firmware 1.2.0): when colour and brightness fades follow each other without a pause, as the sunrise alarm did before 1.3.2, it flickers, then stays lit while reporting that it is off. I saw it five times out of five. Each fade now ends 1 s before the next one, and both trials with this pause went well. I do not know the exact cause inside the bulb. If it gets stuck, turn it on, pick blue, then turn it off.
 - This is a personal project, not a certified Matter product.
 
 ## Tests
